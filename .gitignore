@@ -1,0 +1,7 @@
+venv/
+_pycache_/
+data/
+storage/
+backend/__pycache__/db.cpython-312.pyc
+backend/__pycache__/ingest.cpython-312.pyc
+backend/__pycache__/main.cpython-312.pyc
