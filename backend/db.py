@@ -461,6 +461,39 @@ def delete_source_cascade(
 
     return file_path
 
+def delete_notebook_cascade(conn: sqlite3.Connection, notebook_id: str) -> list[str]:
+    """
+    Purge an entire notebook/chat: sets cancel_requested on active sources,
+    removes all matching rowids from virtual table `vec_chunks`, deletes the
+    notebook row (cascading to sources, chunks, chunk_vectors, claims,
+    claim_conflicts, and chat_messages), and returns file paths to unlink.
+    """
+    conn.execute(
+        "UPDATE sources SET cancel_requested = 1 WHERE notebook_id = ?",
+        (notebook_id,),
+    )
+
+    file_rows = conn.execute(
+        "SELECT file_path FROM sources WHERE notebook_id = ? AND file_path IS NOT NULL",
+        (notebook_id,),
+    ).fetchall()
+    file_paths = [r["file_path"] for r in file_rows]
+
+    vec_rows = conn.execute(
+        "SELECT vec_rowid FROM chunk_vectors WHERE notebook_id = ?",
+        (notebook_id,),
+    ).fetchall()
+    if vec_rows:
+        rowids = [r["vec_rowid"] for r in vec_rows]
+        placeholders = ",".join("?" for _ in rowids)
+        conn.execute(
+            f"DELETE FROM vec_chunks WHERE rowid IN ({placeholders})",
+            rowids,
+        )
+
+    conn.execute("DELETE FROM notebooks WHERE id = ?", (notebook_id,))
+    return file_paths
+
 
 # ---------------------------------------------------------------------------
 # Smoke Test (Run `python db.py` directly on Windows to verify setup)

@@ -372,34 +372,38 @@ def _normalize_topic_key(raw_key: str) -> str:
 def extract_claims_from_chunks(
     chunks_with_ids: list[dict[str, Any]],
     default_doc_date: Optional[str],
+    existing_topic_keys: Optional[list[str]] = None,
 ) -> list[dict[str, Any]]:
     """
-    Extract atomic factual claims tagged with a normalized `topic_key`
-    from ingested chunks using the local Ollama 4B-8B model.
+    Fast ingestion-time atomic claim extraction that reuses existing notebook
+    `topic_key`s so cross-document contradictions and supersessions align reliably.
     """
     if not chunks_with_ids:
         return []
 
-    # Batch chunks into compact windows so extraction stays fast on local 4B-8B models
     extracted_claims: list[dict[str, Any]] = []
-    window_size = 5
+    window_size = 15
+    known_keys_hint = ""
+    if existing_topic_keys:
+        known_keys_hint = (
+            "Existing topic_keys in this notebook (MUST reuse an exact match if the claim is about the same subject): "
+            + ", ".join(sorted(set(existing_topic_keys))[:50])
+            + "\n"
+        )
 
     system_prompt = (
-        "You extract atomic factual claims from document passages for a knowledge graph. "
-        "Return a JSON object with key 'claims', containing a list of objects with:\n"
-        "- 'chunk_id': exact chunk_id string from input\n"
-        "- 'topic_key': short snake_case entity_attribute key (e.g., 'api_rate_limit', 'release_date', 'max_file_size')\n"
-        "- 'claim_text': concise standalone factual statement with exact numbers, dates, or thresholds\n"
-        "- 'effective_date': YYYY-MM-DD if explicitly stated in text, otherwise null\n"
-        "- 'confidence': float between 0.5 and 1.0\n"
-        "Only extract concrete, verifiable facts (metrics, limits, dates, policies, versions, owners). "
-        "Skip filler or vague commentary."
+        "Extract up to 6 key atomic factual claims (numbers, limits, dates, versions, architecture decisions) "
+        "from these passages.\n"
+        f"{known_keys_hint}"
+        "Return JSON: {\"claims\": [{\"chunk_id\": \"...\", \"topic_key\": \"snake_case_key\", "
+        "\"claim_text\": \"concise fact\", \"effective_date\": \"YYYY-MM-DD or null\", \"confidence\": 0.9}]}. "
+        "Skip boilerplate and filler."
     )
 
     for i in range(0, len(chunks_with_ids), window_size):
         batch = chunks_with_ids[i : i + window_size]
         formatted_passages = "\n\n".join(
-            f"[chunk_id={item['chunk_id']}] ({item['location_label']}): {item['content']}"
+            f"[chunk_id={item['chunk_id']}] ({item['location_label']}): {item['content'][:450]}"
             for item in batch
         )
         valid_ids = {item["chunk_id"] for item in batch}
@@ -408,10 +412,9 @@ def extract_claims_from_chunks(
             parsed = _ollama_chat_json(system_prompt, formatted_passages)
             raw_list = parsed.get("claims", []) if isinstance(parsed, dict) else []
         except Exception:
-            # Never fail entire file ingestion if an optional claim batch returns malformed JSON
             continue
 
-        for item in raw_list:
+        for item in raw_list[:6]:
             if not isinstance(item, dict):
                 continue
             c_id = item.get("chunk_id")
@@ -530,19 +533,20 @@ def resolve_and_store_claims(
 ) -> None:
     """
     Insert extracted claims into `claims`, compare against existing claims in the
-    same `notebook_id` (from other sources), update claim statuses (`ACTIVE`,
-    `SUPERSEDED`, `CONFLICTED`), and record pairwise links in `claim_conflicts`.
+    same `notebook_id`, classify into Replace (SUPERSEDES), Coexist (SUPPORTS/CONFLICTS),
+    or Reject (REJECTED for low-confidence/unverified claims), and record edges.
     """
     now = utc_now_iso()
 
     for item in extracted_claims:
         new_claim_id = str(uuid.uuid4())
         topic_key = item["topic_key"]
-        new_status = "ACTIVE"
+        new_conf = float(item["confidence"])
+        new_status = "REJECTED" if new_conf < 0.60 else "ACTIVE"
 
         existing_rows = conn.execute(
             """
-            SELECT id, source_id, topic_key, claim_text, effective_date, status
+            SELECT id, source_id, topic_key, claim_text, effective_date, status, confidence
             FROM claims
             WHERE notebook_id = ?
               AND topic_key = ?
@@ -552,24 +556,38 @@ def resolve_and_store_claims(
             (notebook_id, topic_key, source_id),
         ).fetchall()
 
-        pairwise_links: list[tuple[str, str, str]] = []  # (existing_id, relation_type, reason)
+        pairwise_links: list[tuple[str, str, str]] = []
 
         for row in existing_rows:
             existing_dict = dict(row)
             rel_type, reason = _classify_claim_pair(existing_dict, item)
+
+            # Reject low-confidence incoming claim when it contradicts a high-confidence baseline
+            if (
+                rel_type == "CONFLICTS"
+                and new_conf < 0.70
+                and float(existing_dict.get("confidence", 0.8)) >= 0.85
+            ):
+                new_status = "REJECTED"
+                pairwise_links.append(
+                    (existing_dict["id"], "REJECTS", f"Rejected low-confidence claim ({new_conf:.2f}): {reason}")
+                )
+                continue
+
             pairwise_links.append((existing_dict["id"], rel_type, reason))
 
-            if rel_type == "CONFLICTS":
-                new_status = "CONFLICTED"
-                conn.execute(
-                    "UPDATE claims SET status = 'CONFLICTED' WHERE id = ?",
-                    (existing_dict["id"],),
-                )
-            elif rel_type == "SUPERSEDES":
-                conn.execute(
-                    "UPDATE claims SET status = 'SUPERSEDED' WHERE id = ?",
-                    (existing_dict["id"],),
-                )
+            if new_status != "REJECTED":
+                if rel_type == "CONFLICTS":
+                    new_status = "CONFLICTED"
+                    conn.execute(
+                        "UPDATE claims SET status = 'CONFLICTED' WHERE id = ?",
+                        (existing_dict["id"],),
+                    )
+                elif rel_type == "SUPERSEDES":
+                    conn.execute(
+                        "UPDATE claims SET status = 'SUPERSEDED' WHERE id = ?",
+                        (existing_dict["id"],),
+                    )
 
         conn.execute(
             """
@@ -588,7 +606,7 @@ def resolve_and_store_claims(
                 item["claim_text"],
                 item.get("effective_date"),
                 new_status,
-                item["confidence"],
+                new_conf,
                 now,
             ),
         )
@@ -601,17 +619,8 @@ def resolve_and_store_claims(
                 )
                 VALUES (?, ?, ?, ?, ?, ?, 0, ?)
                 """,
-                (
-                    str(uuid.uuid4()),
-                    notebook_id,
-                    existing_id,
-                    new_claim_id,
-                    rel_type,
-                    reason,
-                    now,
-                ),
+                (str(uuid.uuid4()), notebook_id, existing_id, new_claim_id, rel_type, reason, now),
             )
-
 
 # ---------------------------------------------------------------------------
 # 5. End-to-End Background Ingestion Pipeline (Section 5.1)
@@ -702,11 +711,18 @@ def process_source_ingestion(
                         "content": chunk_obj["content"],
                     }
                 )
+        with db_session(db_path) as conn:
+            key_rows = conn.execute(
+                "SELECT DISTINCT topic_key FROM claims WHERE notebook_id = ?",
+                (notebook_id,),
+            ).fetchall()
+            existing_keys = [r["topic_key"] for r in key_rows]        
 
         # Step 4: Ingestion-time claim & conflict detection
         extracted_claims = extract_claims_from_chunks(
             chunks_with_ids=chunks_with_ids,
             default_doc_date=source.get("doc_date"),
+            existing_topic_keys=existing_keys,
         )
 
         with db_session(db_path) as conn:

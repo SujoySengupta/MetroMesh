@@ -31,6 +31,7 @@ import json
 import logging
 import os
 import re
+import shutil
 import subprocess
 import sys
 import time
@@ -53,12 +54,14 @@ from fastapi import (
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import Response, StreamingResponse
 from pydantic import BaseModel, Field
+# from db import delete_notebook_cascade
 
 from db import (
     DEFAULT_DB_PATH,
     create_notebook,
     create_source,
     db_session,
+    delete_notebook_cascade,
     delete_source_cascade,
     init_db,
     search_similar_chunks,
@@ -96,6 +99,15 @@ class CreateNotebookRequest(BaseModel):
     title: str = Field(..., min_length=1, max_length=200)
 
 
+class UpdateNotebookRequest(BaseModel):
+    title: Optional[str] = Field(default=None, min_length=1, max_length=200)
+    is_pinned: Optional[bool] = None
+
+
+class AutoTitleRequest(BaseModel):
+    first_prompt: str = Field(..., min_length=1)
+
+
 class IngestLinkRequest(BaseModel):
     url: str = Field(..., min_length=5)
     title: Optional[str] = None
@@ -124,34 +136,61 @@ async def _is_ollama_reachable(client: httpx.AsyncClient) -> bool:
         return False
 
 
+def _find_ollama_app_or_cli() -> tuple[Optional[str], bool]:
+    """
+    Prefer Windows GUI tray binary `ollama app.exe` (zero console windows via os.startfile).
+    Fallback to `ollama.exe` CLI path. Returns (path, is_gui_app).
+    """
+    local_app_data = os.environ.get("LOCALAPPDATA", "")
+    if local_app_data:
+        base_dir = Path(local_app_data) / "Programs" / "Ollama"
+        gui_app = base_dir / "ollama app.exe"
+        if gui_app.exists():
+            return str(gui_app), True
+        cli_exe = base_dir / "ollama.exe"
+        if cli_exe.exists():
+            return str(cli_exe), False
+
+    found_cli = shutil.which("ollama")
+    if found_cli:
+        sibling_gui = Path(found_cli).parent / "ollama app.exe"
+        if sibling_gui.exists():
+            return str(sibling_gui), True
+        return found_cli, False
+
+    return None, False
+
+
 async def ensure_ollama_running(max_wait_seconds: float = 20.0) -> None:
     """
-    Probe `http://127.0.0.1:11434/api/tags`. If unreachable, launch `ollama serve`
-    as a detached, windowless Windows background process and poll until ready.
+    Probe `http://127.0.0.1:11434/api/tags`. If unreachable, launch `ollama app.exe`
+    via Windows Shell (`os.startfile`) so zero CMD windows flash.
     """
     async with httpx.AsyncClient() as client:
         if await _is_ollama_reachable(client):
             logger.info("Ollama inference server reachable at %s", OLLAMA_BASE_URL)
             return
 
-        logger.info("Ollama not reachable; launching detached `ollama serve`...")
-        creation_flags = 0
-        if sys.platform == "win32":
-            creation_flags = subprocess.CREATE_NO_WINDOW | subprocess.DETACHED_PROCESS
+        target_path, is_gui_app = _find_ollama_app_or_cli()
+        if not target_path:
+            logger.warning("Ollama installation not found. Start Ollama manually.")
+            return
 
+        logger.info("Launching Ollama background daemon (%s)...", target_path)
         try:
-            subprocess.Popen(
-                ["ollama", "serve"],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                stdin=subprocess.DEVNULL,
-                creationflags=creation_flags,
-                close_fds=True,
-            )
-        except FileNotFoundError:
-            logger.warning(
-                "`ollama` binary not found in PATH. Ensure Ollama is installed before running ingestion or Q&A."
-            )
+            if sys.platform == "win32" and is_gui_app:
+                os.startfile(target_path)
+            else:
+                # Never combine CREATE_NO_WINDOW with DETACHED_PROCESS on Windows
+                subprocess.Popen(
+                    [target_path, "serve"],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    stdin=subprocess.DEVNULL,
+                    creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0,
+                )
+        except Exception as exc:
+            logger.warning("Failed to auto-launch Ollama: %s", exc)
             return
 
         deadline = time.perf_counter() + max_wait_seconds
@@ -161,13 +200,17 @@ async def ensure_ollama_running(max_wait_seconds: float = 20.0) -> None:
                 logger.info("Ollama server started and ready.")
                 return
 
-        logger.warning("Timed out waiting for Ollama to respond after %.1fs.", max_wait_seconds)
+        logger.warning("Timed out waiting for Ollama HTTP API after %.1fs.", max_wait_seconds)
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     STORAGE_ROOT.mkdir(parents=True, exist_ok=True)
     init_db(DEFAULT_DB_PATH)
+    with db_session(DEFAULT_DB_PATH) as conn:
+        cols = {r["name"] for r in conn.execute("PRAGMA table_info(notebooks)").fetchall()}
+        if "is_pinned" not in cols:
+            conn.execute("ALTER TABLE notebooks ADD COLUMN is_pinned INTEGER NOT NULL DEFAULT 0;")
     logger.info("SQLite WAL + sqlite-vec database initialized at %s", DEFAULT_DB_PATH)
     await ensure_ollama_running()
     yield
@@ -215,16 +258,19 @@ def _compute_source_badge(
     status_val: str,
     conflict_count: int,
     superseded_count: int,
+    rejected_count: int,
     active_count: int,
 ) -> str:
     """
-    Derive UI lifecycle badge per Section 3.1:
-    LATEST, CONFLICT, SUPERSEDED, PROCESSING, FAILED, QUEUED, CANCELLED
+    Derive UI lifecycle badge:
+    LATEST, CONFLICT, SUPERSEDED, REJECTED, PROCESSING, FAILED, QUEUED, CANCELLED
     """
     if status_val in ("QUEUED", "PROCESSING", "FAILED", "CANCELLED"):
         return status_val
     if conflict_count > 0:
         return "CONFLICT"
+    if rejected_count > 0 and active_count == 0:
+        return "REJECTED"
     if superseded_count > 0 and active_count == 0:
         return "SUPERSEDED"
     return "LATEST"
@@ -244,19 +290,146 @@ def api_create_notebook(payload: CreateNotebookRequest) -> dict[str, Any]:
 
 @app.get("/notebooks")
 def api_list_notebooks() -> list[dict[str, Any]]:
-    """Helper endpoint to list existing notebooks in the workspace."""
+    """List notebooks ordered by pinned status first, then most recently updated."""
     with db_session(DEFAULT_DB_PATH) as conn:
         rows = conn.execute(
-            "SELECT id, title, created_at, updated_at FROM notebooks ORDER BY updated_at DESC"
+            """
+            SELECT id, title, COALESCE(is_pinned, 0) AS is_pinned, created_at, updated_at
+            FROM notebooks
+            ORDER BY COALESCE(is_pinned, 0) DESC, updated_at DESC
+            """
         ).fetchall()
         return [dict(r) for r in rows]
 
 
+@app.patch("/notebooks/{notebook_id}")
+def api_update_notebook(notebook_id: str, payload: UpdateNotebookRequest) -> dict[str, Any]:
+    """Rename a chat or toggle its pinned state."""
+    with db_session(DEFAULT_DB_PATH) as conn:
+        _assert_notebook_exists(conn, notebook_id)
+        now = utc_now_iso()
+        if payload.title is not None:
+            conn.execute(
+                "UPDATE notebooks SET title = ?, updated_at = ? WHERE id = ?",
+                (payload.title.strip(), now, notebook_id),
+            )
+        if payload.is_pinned is not None:
+            conn.execute(
+                "UPDATE notebooks SET is_pinned = ?, updated_at = ? WHERE id = ?",
+                (1 if payload.is_pinned else 0, now, notebook_id),
+            )
+        row = conn.execute(
+            """
+            SELECT id, title, COALESCE(is_pinned, 0) AS is_pinned, created_at, updated_at
+            FROM notebooks WHERE id = ?
+            """,
+            (notebook_id,),
+        ).fetchone()
+        return dict(row)
+
+
+@app.delete("/notebooks/{notebook_id}", status_code=status.HTTP_204_NO_CONTENT)
+def api_delete_notebook(notebook_id: str) -> Response:
+    """Purge a notebook's database rows, vectors, and stored files."""
+    with db_session(DEFAULT_DB_PATH) as conn:
+        _assert_notebook_exists(conn, notebook_id)
+        file_paths = delete_notebook_cascade(conn, notebook_id)
+
+    for file_path in file_paths:
+        try:
+            path = Path(file_path)
+            if path.exists():
+                path.unlink()
+        except OSError as exc:
+            logger.warning("Failed to delete physical file %s: %s", file_path, exc)
+
+    notebook_dir = STORAGE_ROOT / notebook_id
+    try:
+        if notebook_dir.exists():
+            shutil.rmtree(notebook_dir)
+    except OSError as exc:
+        logger.warning("Failed to delete notebook storage directory %s: %s", notebook_dir, exc)
+
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+
+@app.post("/notebooks/{notebook_id}/auto-title")
+async def api_auto_title_notebook(
+    notebook_id: str,
+    payload: AutoTitleRequest,
+) -> dict[str, Any]:
+    """Generate a short title from the user's first question."""
+    with db_session(DEFAULT_DB_PATH) as conn:
+        _assert_notebook_exists(conn, notebook_id)
+
+    first_prompt = payload.first_prompt.strip()
+    prompt = (
+        "Summarize the user's first question into a clean, single short chat title "
+        "(maximum 7 words, no quotes, no trailing period).\n\n"
+        f"Question: {first_prompt}"
+    )
+
+    generated_title = first_prompt[:48]
+    try:
+        async with httpx.AsyncClient(timeout=20.0) as client:
+            resp = await client.post(
+                f"{OLLAMA_BASE_URL}/api/chat",
+                json={
+                    "model": CHAT_MODEL,
+                    "stream": False,
+                    "keep_alive": "30m",
+                    "options": {"temperature": 0.2, "num_predict": 24},
+                    "messages": [{"role": "user", "content": prompt}],
+                },
+            )
+            resp.raise_for_status()
+            response_body = resp.json()
+            message = response_body.get("message") if isinstance(response_body, dict) else None
+            content = message.get("content") if isinstance(message, dict) else None
+            raw = content.strip().strip("\"'") if isinstance(content, str) else ""
+            first_line = raw.splitlines()[0].strip() if raw else ""
+            if first_line:
+                generated_title = first_line[:60]
+    except (httpx.HTTPError, ValueError) as exc:
+        logger.warning("Failed to generate notebook title with Ollama: %s", exc)
+
+    with db_session(DEFAULT_DB_PATH) as conn:
+        _assert_notebook_exists(conn, notebook_id)
+        conn.execute(
+            "UPDATE notebooks SET title = ?, updated_at = ? WHERE id = ?",
+            (generated_title, utc_now_iso(), notebook_id),
+        )
+        row = conn.execute(
+            """
+            SELECT id, title, COALESCE(is_pinned, 0) AS is_pinned, created_at, updated_at
+            FROM notebooks WHERE id = ?
+            """,
+            (notebook_id,),
+        ).fetchone()
+        return dict(row)
+
+
+@app.get("/notebooks/{notebook_id}/messages")
+def api_list_messages(notebook_id: str) -> list[dict[str, Any]]:
+    """Return persisted user & assistant turns for a notebook when switching chats."""
+    with db_session(DEFAULT_DB_PATH) as conn:
+        _assert_notebook_exists(conn, notebook_id)
+        rows = conn.execute(
+            """
+            SELECT id, role, content, status, citations_json, created_at
+            FROM chat_messages
+            WHERE notebook_id = ?
+            ORDER BY created_at ASC
+            """,
+            (notebook_id,),
+        ).fetchall()
+        return [dict(r) for r in rows]
+
 @app.get("/notebooks/{notebook_id}/sources")
 def api_list_sources(notebook_id: str) -> list[dict[str, Any]]:
     """
-    List sources, statuses, chunk counts, and conflict/supersession badges
-    for the left WinUI 3 Sources panel (polled during active ingestion).
+    List sources, statuses, chunk counts, and conflict/supersession/rejection badges
+    for the left WinUI 3 Sources panel.
     """
     with db_session(DEFAULT_DB_PATH) as conn:
         _assert_notebook_exists(conn, notebook_id)
@@ -278,6 +451,7 @@ def api_list_sources(notebook_id: str) -> list[dict[str, Any]]:
                 (SELECT COUNT(*) FROM chunks c WHERE c.source_id = s.id) AS chunk_count,
                 (SELECT COUNT(*) FROM claims cl WHERE cl.source_id = s.id AND cl.status = 'CONFLICTED') AS conflict_count,
                 (SELECT COUNT(*) FROM claims cl WHERE cl.source_id = s.id AND cl.status = 'SUPERSEDED') AS superseded_count,
+                (SELECT COUNT(*) FROM claims cl WHERE cl.source_id = s.id AND cl.status = 'REJECTED') AS rejected_count,
                 (SELECT COUNT(*) FROM claims cl WHERE cl.source_id = s.id AND cl.status = 'ACTIVE') AS active_claim_count
             FROM sources s
             WHERE s.notebook_id = ?
@@ -293,11 +467,59 @@ def api_list_sources(notebook_id: str) -> list[dict[str, Any]]:
                 status_val=item["status"],
                 conflict_count=item["conflict_count"],
                 superseded_count=item["superseded_count"],
+                rejected_count=item["rejected_count"],
                 active_count=item["active_claim_count"],
             )
             results.append(item)
         return results
 
+@app.get("/notebooks/{notebook_id}/graph")
+def api_get_memory_graph(notebook_id: str) -> dict[str, Any]:
+    """Return claim nodes and human-readable pairwise relation edges for the Memory Graph view."""
+    with db_session(DEFAULT_DB_PATH) as conn:
+        _assert_notebook_exists(conn, notebook_id)
+        nodes = [
+            dict(r)
+            for r in conn.execute(
+                """
+                SELECT cl.id, cl.topic_key, cl.claim_text, cl.effective_date,
+                       cl.status, cl.confidence, s.title AS source_title
+                FROM claims cl
+                JOIN sources s ON s.id = cl.source_id
+                WHERE cl.notebook_id = ?
+                ORDER BY cl.topic_key, cl.created_at ASC
+                """,
+                (notebook_id,),
+            ).fetchall()
+        ]
+        edges = [
+            dict(r)
+            for r in conn.execute(
+                """
+                SELECT
+                    cc.id,
+                    cc.claim_a_id,
+                    cc.claim_b_id,
+                    cc.relation_type,
+                    cc.reason,
+                    cc.resolved,
+                    ca.topic_key,
+                    ca.claim_text AS claim_a_text,
+                    sa.title AS source_a_title,
+                    cb.claim_text AS claim_b_text,
+                    sb.title AS source_b_title
+                FROM claim_conflicts cc
+                JOIN claims ca ON ca.id = cc.claim_a_id
+                JOIN sources sa ON sa.id = ca.source_id
+                JOIN claims cb ON cb.id = cc.claim_b_id
+                JOIN sources sb ON sb.id = cb.source_id
+                WHERE cc.notebook_id = ?
+                ORDER BY cc.created_at ASC
+                """,
+                (notebook_id,),
+            ).fetchall()
+        ]
+        return {"nodes": nodes, "edges": edges}
 
 @app.post("/notebooks/{notebook_id}/sources/upload", status_code=status.HTTP_202_ACCEPTED)
 async def api_upload_source(
