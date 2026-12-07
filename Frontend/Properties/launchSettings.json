@@ -1,0 +1,10 @@
+{
+  "profiles": {
+    "MetroMesh (Package)": {
+      "commandName": "MsixPackage"
+    },
+    "MetroMesh (Unpackaged)": {
+      "commandName": "Project"
+    }
+  }
+}

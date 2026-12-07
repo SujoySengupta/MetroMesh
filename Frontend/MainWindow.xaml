@@ -1,0 +1,587 @@
+<Window
+    x:Class="MetroMesh.MainWindow"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    xmlns:models="using:MetroMesh.Models"
+    xmlns:local="using:MetroMesh"
+    Title="MetroMesh">
+
+    <Window.SystemBackdrop>
+        <MicaBackdrop Kind="BaseAlt"/>
+    </Window.SystemBackdrop>
+
+    <Grid Background="Transparent">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="40"/>
+            <RowDefinition Height="*"/>
+        </Grid.RowDefinitions>
+
+        <!-- Custom Title Bar Region + Sidebar Toggle (Yellow) + New Chat (Orange) + Memory Graph -->
+        <Grid Grid.Row="0" Background="Transparent">
+            <Border x:Name="AppTitleBar" Background="Transparent" Padding="22,0,0,0"/>
+
+            <!-- Left Title Bar Controls (Yellow Box: Chat History Sidebar Button) -->
+            <StackPanel Orientation="Horizontal" Spacing="10" VerticalAlignment="Center" Margin="22,0,0,0">
+                <TextBlock Text="METROMESH" FontFamily="Segoe UI" FontSize="11" FontWeight="SemiBold"
+                           CharacterSpacing="200" Foreground="{ThemeResource SystemAccentColor}" VerticalAlignment="Center"/>
+                <TextBlock Text="/" FontFamily="Segoe UI" FontSize="11" FontWeight="Light"
+                           Foreground="{ThemeResource TextFillColorTertiaryBrush}" VerticalAlignment="Center"/>
+                <TextBlock Text="{x:Bind ViewModel.HeaderSubtitle, Mode=OneWay}"
+                           FontFamily="Segoe UI" FontSize="11" FontWeight="SemiBold"
+                           CharacterSpacing="140"
+                           Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                           VerticalAlignment="Center"
+                           MaxWidth="420"
+                           TextTrimming="CharacterEllipsis"/>
+
+                <Button x:Name="ChatsToggleButton"
+                        Command="{x:Bind ViewModel.ToggleChatSidebarCommand}"
+                        Background="{x:Bind ViewModel.ChatSidebarButtonBackground, Mode=OneWay}"
+                        Foreground="{x:Bind ViewModel.ChatSidebarButtonForeground, Mode=OneWay}"
+                        BorderBrush="{ThemeResource DividerStrokeColorDefaultBrush}"
+                        CornerRadius="4" Padding="10,3" Margin="6,0,0,0">
+                    <TextBlock Text="☰ CHATS" FontFamily="Segoe UI" FontSize="10" FontWeight="SemiBold" CharacterSpacing="120"/>
+                </Button>
+            </StackPanel>
+
+            <!-- Right Title Bar Controls (Orange Box: + NEW CHAT + MEMORY GRAPH) -->
+            <StackPanel Orientation="Horizontal" Spacing="8" HorizontalAlignment="Right" VerticalAlignment="Center" Margin="0,0,154,0">
+                <Button Command="{x:Bind ViewModel.CreateNewChatCommand}"
+                        Style="{StaticResource AccentButtonStyle}"
+                        CornerRadius="4" Padding="12,4">
+                    <TextBlock Text="+ NEW CHAT" FontFamily="Segoe UI" FontSize="10" FontWeight="SemiBold" CharacterSpacing="140"/>
+                </Button>
+
+                <Button x:Name="GraphToggleButton"
+                        Command="{x:Bind ViewModel.ToggleGraphViewCommand}"
+                        Background="{x:Bind ViewModel.GraphButtonBackground, Mode=OneWay}"
+                        Foreground="{x:Bind ViewModel.GraphButtonForeground, Mode=OneWay}"
+                        BorderBrush="{ThemeResource DividerStrokeColorDefaultBrush}"
+                        CornerRadius="4" Padding="12,4">
+                    <TextBlock Text="MEMORY GRAPH" FontFamily="Segoe UI" FontSize="10" FontWeight="SemiBold" CharacterSpacing="140"/>
+                </Button>
+            </StackPanel>
+        </Grid>
+
+        <!-- Main Split Layout -->
+        <Grid Grid.Row="1">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="320"/>
+                <ColumnDefinition Width="*"/>
+            </Grid.ColumnDefinitions>
+
+            <!-- LEFT PANE: SOURCES PANEL + EMPTY PLACEHOLDER -->
+            <Border Grid.Column="0"
+                    AllowDrop="True"
+                    DragOver="SourcesPanel_DragOver"
+                    Drop="SourcesPanel_Drop"
+                    Background="{ThemeResource SubtleFillColorSecondaryBrush}"
+                    BorderBrush="{ThemeResource DividerStrokeColorDefaultBrush}"
+                    BorderThickness="0,1,1,0"
+                    CornerRadius="0,8,0,0"
+                    Padding="22,20,22,20">
+                <Grid RowSpacing="12">
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="Auto"/>
+                        <RowDefinition Height="Auto"/>
+                        <RowDefinition Height="*"/>
+                        <RowDefinition Height="Auto"/>
+                    </Grid.RowDefinitions>
+
+                    <!-- Metro Lowercase Panorama Header -->
+                    <Grid Grid.Row="0">
+                        <StackPanel>
+                            <TextBlock Text="TIMELINE INDEX • DROP FILES ANYWHERE" FontFamily="Segoe UI" FontSize="10" FontWeight="SemiBold"
+                                       CharacterSpacing="160" Foreground="{ThemeResource TextFillColorSecondaryBrush}"/>
+                            <TextBlock Text="sources" FontFamily="Segoe UI" FontSize="42" FontWeight="Light"
+                                       CharacterSpacing="-20" Foreground="{ThemeResource TextFillColorPrimaryBrush}" Margin="0,-6,0,0"/>
+                        </StackPanel>
+                    </Grid>
+
+                    <!-- Conflicts / Superseded Filter Tabs -->
+                    <Grid Grid.Row="1" ColumnSpacing="6">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*"/>
+                            <ColumnDefinition Width="*"/>
+                            <ColumnDefinition Width="*"/>
+                        </Grid.ColumnDefinitions>
+                        <Button Grid.Column="0" HorizontalAlignment="Stretch" CornerRadius="4" Padding="6,5"
+                                Command="{x:Bind ViewModel.SetSourceFilterCommand}" CommandParameter="ALL">
+                            <TextBlock Text="ALL" FontSize="10" FontWeight="SemiBold" CharacterSpacing="120"/>
+                        </Button>
+                        <Button Grid.Column="1" HorizontalAlignment="Stretch" CornerRadius="4" Padding="6,5"
+                                Background="#33D83B01" BorderBrush="#D83B01"
+                                Command="{x:Bind ViewModel.SetSourceFilterCommand}" CommandParameter="CONFLICT">
+                            <TextBlock Text="CONFLICTS" FontSize="10" FontWeight="SemiBold" CharacterSpacing="100" Foreground="#FF8C00"/>
+                        </Button>
+                        <Button Grid.Column="2" HorizontalAlignment="Stretch" CornerRadius="4" Padding="6,5"
+                                Command="{x:Bind ViewModel.SetSourceFilterCommand}" CommandParameter="SUPERSEDED">
+                            <TextBlock Text="SUPERSEDED" FontSize="10" FontWeight="SemiBold" CharacterSpacing="80"/>
+                        </Button>
+                    </Grid>
+
+                    <!-- Live Metro Source Tiles + Centered Empty Drop Prompt -->
+                    <Grid Grid.Row="2">
+                        <ListView ItemsSource="{x:Bind ViewModel.Sources}" SelectionMode="None">
+                            <ListView.ItemContainerStyle>
+                                <Style TargetType="ListViewItem">
+                                    <Setter Property="HorizontalContentAlignment" Value="Stretch"/>
+                                    <Setter Property="Padding" Value="0,4"/>
+                                </Style>
+                            </ListView.ItemContainerStyle>
+                            <ListView.ItemTemplate>
+                                <DataTemplate x:DataType="models:SourceItemViewModel">
+                                    <Border Background="{x:Bind CardBackground, Mode=OneWay}"
+                                            BorderBrush="{x:Bind CardBorderBrush, Mode=OneWay}"
+                                            BorderThickness="2,1,1,1"
+                                            CornerRadius="6" Padding="10,10,10,8">
+                                        <StackPanel Spacing="6">
+                                            <Grid ColumnSpacing="8">
+                                                <Grid.ColumnDefinitions>
+                                                    <ColumnDefinition Width="Auto"/>
+                                                    <ColumnDefinition Width="*"/>
+                                                    <ColumnDefinition Width="Auto"/>
+                                                </Grid.ColumnDefinitions>
+
+                                                <Grid Grid.Column="0" VerticalAlignment="Center">
+                                                    <Button Content="■"
+                                                            ToolTipService.ToolTip="Stop Upload &amp; Cancel Ingestion"
+                                                            Visibility="{x:Bind IsInProgress, Mode=OneWay}"
+                                                            Click="StopSourceUploadButton_Click"
+                                                            Background="#D83B01"
+                                                            Foreground="White"
+                                                            FontSize="10"
+                                                            FontWeight="Bold"
+                                                            Padding="7,4"
+                                                            CornerRadius="4"
+                                                            AutomationProperties.Name="Stop source upload"/>
+
+                                                    <CheckBox MinWidth="22"
+                                                              Visibility="{x:Bind CheckboxVisibility, Mode=OneWay}"
+                                                              IsChecked="{x:Bind IsActive, Mode=TwoWay}"
+                                                              Click="SourceActiveCheckBox_Click"/>
+                                                </Grid>
+
+                                                <StackPanel Grid.Column="1" Spacing="2">
+                                                    <TextBlock Text="{x:Bind HeaderTag, Mode=OneWay}"
+                                                               FontFamily="Segoe UI" FontSize="10" FontWeight="SemiBold"
+                                                               CharacterSpacing="140"
+                                                               Foreground="{ThemeResource TextFillColorPrimaryBrush}"/>
+
+                                                    <TextBlock Text="{x:Bind Title}" FontFamily="Segoe UI" FontSize="15" FontWeight="Light"
+                                                               Foreground="{ThemeResource TextFillColorPrimaryBrush}"
+                                                               TextTrimming="CharacterEllipsis"/>
+
+                                                    <TextBlock Text="{x:Bind SummaryLine, Mode=OneWay}" FontFamily="Segoe UI" FontSize="11" FontWeight="SemiLight"
+                                                               Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                                                               TextWrapping="Wrap"/>
+                                                </StackPanel>
+
+                                                <Button Grid.Column="2" Content="✕" FontSize="10" Padding="6,2"
+                                                        VerticalAlignment="Top"
+                                                        Background="Transparent" BorderThickness="0"
+                                                        Click="DeleteSourceButton_Click"/>
+                                            </Grid>
+
+                                            <ProgressBar Minimum="0"
+                                                         Maximum="100"
+                                                         Height="4"
+                                                         CornerRadius="2"
+                                                         Value="{x:Bind Progress, Mode=OneWay}"
+                                                         Visibility="{x:Bind IsInProgress, Mode=OneWay}"/>
+                                        </StackPanel>
+                                    </Border>
+                                </DataTemplate>
+                            </ListView.ItemTemplate>
+                        </ListView>
+
+                        <Button Click="BrowseSources_Click"
+                                HorizontalAlignment="Stretch"
+                                VerticalAlignment="Center"
+                                Background="Transparent"
+                                BorderBrush="{ThemeResource DividerStrokeColorDefaultBrush}"
+                                BorderThickness="1" CornerRadius="8" Padding="16"
+                                Visibility="{x:Bind ViewModel.HasNoSources, Mode=OneWay}">
+                            <StackPanel Spacing="4">
+                                <TextBlock Text="DRAG AND DROP FILES HERE"
+                                           FontFamily="Segoe UI" FontSize="12" FontWeight="SemiBold"
+                                           CharacterSpacing="160"
+                                           Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                                           HorizontalAlignment="Center"/>
+                                <TextBlock Text="or click to browse (.pdf, .pptx, .csv, .txt)"
+                                           FontFamily="Segoe UI" FontSize="11" FontWeight="Light"
+                                           Foreground="{ThemeResource TextFillColorTertiaryBrush}"
+                                           HorizontalAlignment="Center"/>
+                            </StackPanel>
+                        </Button>
+                    </Grid>
+
+                    <!-- Web / YouTube Link Input + Browse Files Button -->
+                    <Grid Grid.Row="3" ColumnSpacing="6">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*"/>
+                            <ColumnDefinition Width="Auto"/>
+                            <ColumnDefinition Width="Auto"/>
+                        </Grid.ColumnDefinitions>
+                        <TextBox Grid.Column="0"
+                                 PlaceholderText="Paste URL..."
+                                 Text="{x:Bind ViewModel.LinkInput, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"
+                                 FontFamily="Segoe UI" FontSize="12"/>
+                        <Button Grid.Column="1" Command="{x:Bind ViewModel.AddLinkCommand}"
+                                Background="{ThemeResource SubtleFillColorTertiaryBrush}" CornerRadius="6" Padding="10,6">
+                            <TextBlock Text="+ LINK" FontFamily="Segoe UI" FontSize="11" FontWeight="SemiBold" CharacterSpacing="100"/>
+                        </Button>
+                        <Button Grid.Column="2" Click="BrowseSources_Click"
+                                Style="{StaticResource AccentButtonStyle}" CornerRadius="6" Padding="10,6">
+                            <TextBlock Text="+ FILES" FontFamily="Segoe UI" FontSize="11" FontWeight="SemiBold" CharacterSpacing="100"/>
+                        </Button>
+                    </Grid>
+                </Grid>
+            </Border>
+
+            <!-- RIGHT PANE: FLUENT-METRO PANORAMA CANVAS -->
+            <Grid Grid.Column="1">
+                <Grid.RowDefinitions>
+                    <RowDefinition Height="Auto"/>
+                    <RowDefinition Height="*"/>
+                    <RowDefinition Height="Auto"/>
+                </Grid.RowDefinitions>
+
+                <!-- TOP METRO PIVOT JUMP STRIP -->
+                <ScrollViewer x:Name="PillScroller"
+                              Grid.Row="0"
+                              Margin="40,12,40,0"
+                              HorizontalScrollBarVisibility="Auto"
+                              VerticalScrollBarVisibility="Disabled"
+                              Padding="0,0,0,18">
+                    <ItemsControl x:Name="PillItemsControl" ItemsSource="{x:Bind ViewModel.Turns}">
+                        <ItemsControl.ItemsPanel>
+                            <ItemsPanelTemplate>
+                                <StackPanel Orientation="Horizontal" Spacing="10"/>
+                            </ItemsPanelTemplate>
+                        </ItemsControl.ItemsPanel>
+                        <ItemsControl.ItemTemplate>
+                            <DataTemplate x:DataType="models:QATurnViewModel">
+                                <Button Click="JumpToTurn_Click"
+                                        Background="{x:Bind PillBackground, Mode=OneWay}"
+                                        CornerRadius="4" Padding="12,5">
+                                    <TextBlock Text="{x:Bind IndexPill}" FontFamily="Segoe UI" FontSize="11"
+                                           FontWeight="SemiBold" CharacterSpacing="120"
+                                           Foreground="{x:Bind PillForeground, Mode=OneWay}"/>
+                                </Button>
+                            </DataTemplate>
+                        </ItemsControl.ItemTemplate>
+                    </ItemsControl>
+                </ScrollViewer>
+
+                <!-- CENTER STAGE: FULL-WIDTH METRO STATION FLIPVIEW -->
+                <Grid Grid.Row="1">
+                    <TextBlock Text="Your chats show here"
+                               FontFamily="Segoe UI" FontSize="26" FontWeight="Light"
+                               Foreground="{ThemeResource TextFillColorTertiaryBrush}"
+                               HorizontalAlignment="Center" VerticalAlignment="Center"
+                               IsHitTestVisible="False"
+                               Visibility="{x:Bind ViewModel.HasNoTurns, Mode=OneWay}"/>
+
+                    <FlipView x:Name="StationFlipView"
+                              ItemsSource="{x:Bind ViewModel.Turns}"
+                              SelectedIndex="{x:Bind ViewModel.ActiveTurnIndex, Mode=TwoWay}"
+                              UseTouchAnimationsForAllNavigation="True"
+                              Background="Transparent">
+                        <FlipView.Resources>
+                            <SolidColorBrush x:Key="FlipViewButtonBackground" Color="Transparent"/>
+                            <SolidColorBrush x:Key="FlipViewButtonBackgroundPointerOver" Color="Transparent"/>
+                            <SolidColorBrush x:Key="FlipViewButtonBackgroundPressed" Color="Transparent"/>
+                            <SolidColorBrush x:Key="FlipViewButtonForeground" Color="Transparent"/>
+                            <SolidColorBrush x:Key="FlipViewButtonForegroundPointerOver" Color="Transparent"/>
+                            <SolidColorBrush x:Key="FlipViewButtonForegroundPressed" Color="Transparent"/>
+                        </FlipView.Resources>
+
+                        <FlipView.ItemTemplate>
+                            <DataTemplate x:DataType="models:QATurnViewModel">
+                                <Grid Padding="56,12,56,12">
+                                    <Grid.RowDefinitions>
+                                        <RowDefinition Height="Auto"/>
+                                        <RowDefinition Height="Auto"/>
+                                        <RowDefinition Height="*"/>
+                                    </Grid.RowDefinitions>
+
+                                    <StackPanel Grid.Row="0"
+                                                Background="Transparent"
+                                                PointerWheelChanged="QuestionHeader_PointerWheelChanged"
+                                                Margin="0,0,0,12">
+                                        <StackPanel Orientation="Horizontal" Spacing="10" Margin="0,0,0,4">
+                                            <TextBlock Text="{x:Bind StatusHeader, Mode=OneWay}" FontFamily="Segoe UI" FontSize="11"
+                                                       FontWeight="SemiBold" CharacterSpacing="160"
+                                                       Foreground="{ThemeResource SystemAccentColor}"/>
+                                            <Border Background="#D83B01" CornerRadius="3" Padding="6,1"
+                                                    Visibility="{x:Bind WasStopped, Mode=OneWay}">
+                                                <TextBlock Text="STOPPED" FontSize="10" FontWeight="Bold" Foreground="White"/>
+                                            </Border>
+                                        </StackPanel>
+
+                                        <TextBlock Text="{x:Bind Question}"
+                                                   FontFamily="Segoe UI" FontSize="36" FontWeight="Light" CharacterSpacing="-15"
+                                                   Foreground="{ThemeResource TextFillColorPrimaryBrush}"
+                                                   TextWrapping="Wrap" LineHeight="42"/>
+                                        <Border Height="3" Width="84" CornerRadius="2"
+                                                Background="{ThemeResource SystemAccentColor}" HorizontalAlignment="Left" Margin="0,10,0,0"/>
+                                    </StackPanel>
+
+                                    <StackPanel Grid.Row="1" Spacing="8" Margin="0,0,0,14"
+                                                Visibility="{x:Bind HasAnyCards, Mode=OneWay}">
+                                        <StackPanel Orientation="Horizontal" Spacing="8">
+                                            <Button Tag="CONFLICT" Click="ProvenanceTab_Click"
+                                                    Visibility="{x:Bind HasConflicts, Mode=OneWay}"
+                                                    Background="#D83B01" CornerRadius="4" Padding="10,4">
+                                                <TextBlock Text="{x:Bind ConflictTabLabel, Mode=OneWay}"
+                                                           FontFamily="Segoe UI" FontSize="11" FontWeight="SemiBold" Foreground="White"/>
+                                            </Button>
+
+                                            <Button Tag="SUPERSEDED" Click="ProvenanceTab_Click"
+                                                    Visibility="{x:Bind HasSuperseded, Mode=OneWay}"
+                                                    Background="{ThemeResource SubtleFillColorTertiaryBrush}"
+                                                    CornerRadius="4" Padding="10,4">
+                                                <TextBlock Text="{x:Bind SupersededTabLabel, Mode=OneWay}"
+                                                           FontFamily="Segoe UI" FontSize="11" FontWeight="SemiBold"/>
+                                            </Button>
+
+                                            <Button Tag="ACTIVE" Click="ProvenanceTab_Click"
+                                                    Background="#008272" CornerRadius="4" Padding="10,4">
+                                                <TextBlock Text="{x:Bind ActiveTabLabel, Mode=OneWay}"
+                                                           FontFamily="Segoe UI" FontSize="11" FontWeight="SemiBold" Foreground="White"/>
+                                            </Button>
+                                        </StackPanel>
+
+                                        <Border Background="{ThemeResource SubtleFillColorSecondaryBrush}"
+                                                BorderBrush="{ThemeResource DividerStrokeColorDefaultBrush}"
+                                                BorderThickness="1" CornerRadius="6" Padding="8"
+                                                MaxHeight="220"
+                                                Visibility="{x:Bind IsDrawerOpen, Mode=OneWay}">
+                                            <ScrollViewer VerticalScrollBarVisibility="Auto">
+                                                <ItemsControl ItemsSource="{x:Bind VisibleCards}">
+                                                    <ItemsControl.ItemTemplate>
+                                                        <DataTemplate x:DataType="models:ProvenanceCardDto">
+                                                            <Button HorizontalAlignment="Stretch"
+                                                                    HorizontalContentAlignment="Stretch"
+                                                                    Background="Transparent" BorderThickness="0"
+                                                                    Padding="0" Margin="0,3"
+                                                                    Click="ProvenanceCardItem_Click">
+                                                                <Border Background="{x:Bind TileBackground}" CornerRadius="5" Padding="12,8">
+                                                                    <StackPanel Spacing="4">
+                                                                        <Grid>
+                                                                            <TextBlock Text="{x:Bind Status}" FontFamily="Segoe UI" FontSize="10"
+                                                                                       FontWeight="Bold" CharacterSpacing="120" Foreground="#FFFFFF"/>
+                                                                            <TextBlock Text="CLICK TO EXPAND" FontFamily="Segoe UI" FontSize="9"
+                                                                                       CharacterSpacing="100" Foreground="#DCEEFB" HorizontalAlignment="Right"/>
+                                                                        </Grid>
+                                                                        <TextBlock Text="{x:Bind HeaderText}" FontFamily="Segoe UI" FontSize="14"
+                                                                                   FontWeight="SemiBold" Foreground="#FFFFFF"/>
+                                                                        <TextBlock Text="{x:Bind BodyText}" FontFamily="Segoe UI" FontSize="12"
+                                                                                   FontWeight="SemiLight" Foreground="#F1F5F9"
+                                                                                   TextWrapping="Wrap"
+                                                                                   Visibility="{x:Bind IsExpanded, Mode=OneWay}"/>
+                                                                    </StackPanel>
+                                                                </Border>
+                                                            </Button>
+                                                        </DataTemplate>
+                                                    </ItemsControl.ItemTemplate>
+                                                </ItemsControl>
+                                            </ScrollViewer>
+                                        </Border>
+                                    </StackPanel>
+
+                                    <ScrollViewer Grid.Row="2"
+                                                  VerticalScrollBarVisibility="Auto"
+                                                  HorizontalScrollBarVisibility="Disabled"
+                                                  Padding="0,0,12,16">
+                                        <TextBlock FontFamily="Segoe UI" FontSize="17" FontWeight="SemiLight"
+                                                   Foreground="{ThemeResource TextFillColorPrimaryBrush}"
+                                                   TextWrapping="Wrap" LineHeight="28"
+                                                   IsTextSelectionEnabled="True"
+                                                   local:MarkdownTextHelper.Markdown="{x:Bind AnswerText, Mode=OneWay}"/>
+                                    </ScrollViewer>
+                                </Grid>
+                            </DataTemplate>
+                        </FlipView.ItemTemplate>
+                    </FlipView>
+
+                    <StackPanel Orientation="Vertical" Spacing="6"
+                                HorizontalAlignment="Left" VerticalAlignment="Top"
+                                Margin="10,46,0,0">
+                        <Button Content="&lt;&lt;" ToolTipService.ToolTip="First Stop"
+                                Command="{x:Bind ViewModel.GoFirstTurnCommand}"
+                                IsEnabled="{x:Bind ViewModel.CanGoPrev, Mode=OneWay}"
+                                Background="{ThemeResource LayerFillColorDefaultBrush}"
+                                BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
+                                FontSize="11" FontWeight="Bold" Padding="8,6" CornerRadius="4"/>
+                        <Button Content="&lt;" ToolTipService.ToolTip="Previous Stop"
+                                Command="{x:Bind ViewModel.GoPrevTurnCommand}"
+                                IsEnabled="{x:Bind ViewModel.CanGoPrev, Mode=OneWay}"
+                                Background="{ThemeResource LayerFillColorDefaultBrush}"
+                                BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
+                                FontSize="12" FontWeight="Bold" Padding="10,6" CornerRadius="4"/>
+                    </StackPanel>
+
+                    <StackPanel Orientation="Vertical" Spacing="6"
+                                HorizontalAlignment="Right" VerticalAlignment="Top"
+                                Margin="0,46,14,0">
+                        <Button Content="&gt;&gt;" ToolTipService.ToolTip="Latest Stop"
+                                Command="{x:Bind ViewModel.GoLastTurnCommand}"
+                                IsEnabled="{x:Bind ViewModel.CanGoNext, Mode=OneWay}"
+                                Background="{ThemeResource LayerFillColorDefaultBrush}"
+                                BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
+                                FontSize="11" FontWeight="Bold" Padding="8,6" CornerRadius="4"/>
+                        <Button Content="&gt;" ToolTipService.ToolTip="Next Stop"
+                                Command="{x:Bind ViewModel.GoNextTurnCommand}"
+                                IsEnabled="{x:Bind ViewModel.CanGoNext, Mode=OneWay}"
+                                Background="{ThemeResource LayerFillColorDefaultBrush}"
+                                BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
+                                FontSize="12" FontWeight="Bold" Padding="10,6" CornerRadius="4"/>
+                    </StackPanel>
+                </Grid>
+
+                <!-- MEMORY GRAPH OVERLAY PANEL -->
+                <Border x:Name="MemoryGraphDrawer"
+                        Grid.Row="1"
+                        Margin="40,18"
+                        Background="{ThemeResource SolidBackgroundFillColorBaseBrush}"
+                        BorderBrush="{ThemeResource DividerStrokeColorDefaultBrush}"
+                        BorderThickness="1"
+                        CornerRadius="8"
+                        Padding="22"
+                        Visibility="{x:Bind ViewModel.IsGraphViewOpen, Mode=OneWay}">
+                    <Grid RowSpacing="12">
+                        <Grid.RowDefinitions>
+                            <RowDefinition Height="Auto"/>
+                            <RowDefinition Height="*"/>
+                        </Grid.RowDefinitions>
+                        <TextBlock Grid.Row="0" Text="TEMPORAL MEMORY GRAPH (ACTIVE • SUPERSEDED • CONFLICTED • REJECTED)"
+                                   FontFamily="Segoe UI" FontSize="11" FontWeight="SemiBold" CharacterSpacing="140"
+                                   Foreground="{ThemeResource SystemAccentColor}"/>
+                        <ScrollViewer Grid.Row="1">
+                            <ItemsControl ItemsSource="{x:Bind ViewModel.GraphNodes}">
+                                <ItemsControl.ItemTemplate>
+                                    <DataTemplate x:DataType="models:GraphNodeDto">
+                                        <Border Margin="0,4" Background="{ThemeResource SubtleFillColorSecondaryBrush}"
+                                                BorderBrush="{x:Bind StatusBrush}" BorderThickness="3,0,0,0"
+                                                CornerRadius="4" Padding="12,8">
+                                            <StackPanel Spacing="2">
+                                                <TextBlock Text="{x:Bind MetaLine}" FontSize="11" Foreground="{ThemeResource TextFillColorSecondaryBrush}"/>
+                                                <TextBlock Text="{x:Bind ClaimText}" FontSize="14" Foreground="{ThemeResource TextFillColorPrimaryBrush}" TextWrapping="Wrap"/>
+                                            </StackPanel>
+                                        </Border>
+                                    </DataTemplate>
+                                </ItemsControl.ItemTemplate>
+                            </ItemsControl>
+                        </ScrollViewer>
+                    </Grid>
+                </Border>
+
+                <!-- CHAT HISTORY SIDEBAR DRAWER (Toggled by ☰ CHATS Button) -->
+                <Border x:Name="ChatSidebarDrawer"
+                        Grid.Row="1"
+                        Width="290"
+                        HorizontalAlignment="Left"
+                        Margin="16,12,0,18"
+                        Background="{ThemeResource SolidBackgroundFillColorBaseBrush}"
+                        BorderBrush="{ThemeResource DividerStrokeColorDefaultBrush}"
+                        BorderThickness="1"
+                        CornerRadius="8"
+                        Padding="16"
+                        Visibility="{x:Bind ViewModel.IsChatSidebarOpen, Mode=OneWay}">
+                    <Grid RowSpacing="10">
+                        <Grid.RowDefinitions>
+                            <RowDefinition Height="Auto"/>
+                            <RowDefinition Height="*"/>
+                        </Grid.RowDefinitions>
+                        <TextBlock Grid.Row="0" Text="ALL CHATS" FontFamily="Segoe UI" FontSize="11"
+                                   FontWeight="SemiBold" CharacterSpacing="160"
+                                   Foreground="{ThemeResource SystemAccentColor}"/>
+                        <ListView Grid.Row="1"
+                                  x:Name="ChatHistoryList"
+                                  ItemsSource="{x:Bind ViewModel.Notebooks}"
+                                  SelectionMode="Single"
+                                  ItemClick="ChatHistoryList_ItemClick"
+                                  IsItemClickEnabled="True">
+                            <ListView.ItemContainerStyle>
+                                <Style TargetType="ListViewItem">
+                                    <Setter Property="HorizontalContentAlignment" Value="Stretch"/>
+                                    <Setter Property="Padding" Value="4,2"/>
+                                </Style>
+                            </ListView.ItemContainerStyle>
+                            <ListView.ItemTemplate>
+                                <DataTemplate x:DataType="models:NotebookDto">
+                                    <Grid ColumnSpacing="6" Padding="4,6">
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="*"/>
+                                            <ColumnDefinition Width="Auto"/>
+                                        </Grid.ColumnDefinitions>
+
+                                        <TextBlock Grid.Column="0"
+                                                   Text="{x:Bind DisplayTitle, Mode=OneWay}"
+                                                   FontFamily="Segoe UI" FontSize="13" FontWeight="SemiLight"
+                                                   VerticalAlignment="Center"
+                                                   TextTrimming="CharacterEllipsis"/>
+
+                                        <Button Grid.Column="1"
+                                                Content="•••"
+                                                FontSize="11"
+                                                Padding="8,3"
+                                                Background="Transparent"
+                                                BorderThickness="0">
+                                            <Button.Flyout>
+                                                <MenuFlyout Placement="BottomEdgeAlignedRight">
+                                                    <MenuFlyoutItem Text="{x:Bind PinMenuLabel, Mode=OneWay}"
+                                                                    Tag="{x:Bind}"
+                                                                    Click="PinChatMenuItem_Click"/>
+                                                    <MenuFlyoutItem Text="Rename Chat"
+                                                                    Tag="{x:Bind}"
+                                                                    Click="RenameChatMenuItem_Click"/>
+                                                    <MenuFlyoutSeparator/>
+                                                    <MenuFlyoutItem Text="Delete"
+                                                                    Tag="{x:Bind}"
+                                                                    Foreground="#FF5252"
+                                                                    Click="DeleteChatMenuItem_Click"/>
+                                                </MenuFlyout>
+                                            </Button.Flyout>
+                                        </Button>
+                                    </Grid>
+                                </DataTemplate>
+                            </ListView.ItemTemplate>
+                        </ListView>
+                    </Grid>
+                </Border>
+
+                <!-- BOTTOM FLUENT-METRO PROMPT BAR -->
+                <Border Grid.Row="2"
+                        Background="{ThemeResource SubtleFillColorSecondaryBrush}"
+                        BorderBrush="{ThemeResource DividerStrokeColorDefaultBrush}"
+                        BorderThickness="0,1,0,0"
+                        Padding="40,14">
+                    <Grid ColumnSpacing="12">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*"/>
+                            <ColumnDefinition Width="Auto"/>
+                        </Grid.ColumnDefinitions>
+
+                        <TextBox Grid.Column="0"
+                                 PlaceholderText="Ask a question across your timeline..."
+                                 Text="{x:Bind ViewModel.PromptInput, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"
+                                 KeyDown="PromptBox_KeyDown"
+                                 FontFamily="Segoe UI" FontWeight="SemiLight"
+                                 CornerRadius="6" FontSize="15" Padding="12,9"/>
+
+                        <Button Grid.Column="1" Width="110" Height="40"
+                                Command="{x:Bind ViewModel.SendOrStopCommand}"
+                                Style="{StaticResource AccentButtonStyle}"
+                                CornerRadius="6">
+                            <TextBlock Text="{x:Bind ViewModel.ActionButtonLabel, Mode=OneWay}" FontFamily="Segoe UI" FontSize="12"
+                                       FontWeight="SemiBold" CharacterSpacing="140"/>
+                        </Button>
+                    </Grid>
+                </Border>
+            </Grid>
+        </Grid>
+    </Grid>
+</Window>

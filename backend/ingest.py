@@ -651,7 +651,7 @@ def process_source_ingestion(
 
         source = dict(row)
         conn.execute(
-            "UPDATE sources SET status = 'PROCESSING', updated_at = ? WHERE id = ?",
+            "UPDATE sources SET status = 'PROCESSING', progress = 10, updated_at = ? WHERE id = ?",
             (utc_now_iso(), source_id),
         )
 
@@ -664,6 +664,9 @@ def process_source_ingestion(
             file_path=source["file_path"],
             source_url=source["source_url"],
         )
+        with db_session(db_path) as check_conn:
+            if is_source_cancelled(check_conn, source_id):
+                raise IngestionCancelledError("Source cancelled during extraction.")
         if not records:
             raise ValueError("No extractable text content found in source.")
 
@@ -671,6 +674,13 @@ def process_source_ingestion(
         chunks = chunk_records(records)
         if not chunks:
             raise ValueError("Source produced zero non-empty chunks after splitting.")
+        with db_session(db_path) as conn:
+            if is_source_cancelled(conn, source_id):
+                raise IngestionCancelledError("Source cancelled after chunking.")
+            conn.execute(
+                "UPDATE sources SET progress = 20, updated_at = ? WHERE id = ?",
+                (utc_now_iso(), source_id),
+            )
 
         # Step 3b: Batched Ollama embedding with mid-flight cancellation checks
         all_embeddings: list[list[float]] = []
@@ -682,6 +692,14 @@ def process_source_ingestion(
             batch_texts = [c["content"] for c in chunks[start : start + EMBED_BATCH_SIZE]]
             batch_vectors = embed_texts_batch(batch_texts)
             all_embeddings.extend(batch_vectors)
+            pct = 20 + int(((start + len(batch_texts)) / len(chunks)) * 55)
+            with db_session(db_path) as conn:
+                if is_source_cancelled(conn, source_id):
+                    raise IngestionCancelledError("Source cancelled during embedding.")
+                conn.execute(
+                    "UPDATE sources SET progress = ?, updated_at = ? WHERE id = ?",
+                    (pct, utc_now_iso(), source_id),
+                )
 
         # Check cancellation once more right before committing vectors
         with db_session(db_path) as check_conn:
@@ -719,6 +737,14 @@ def process_source_ingestion(
             existing_keys = [r["topic_key"] for r in key_rows]        
 
         # Step 4: Ingestion-time claim & conflict detection
+        with db_session(db_path) as conn:
+            if is_source_cancelled(conn, source_id):
+                raise IngestionCancelledError("Source cancelled before claim extraction.")
+            conn.execute(
+                "UPDATE sources SET progress = 80, updated_at = ? WHERE id = ?",
+                (utc_now_iso(), source_id),
+            )
+
         extracted_claims = extract_claims_from_chunks(
             chunks_with_ids=chunks_with_ids,
             default_doc_date=source.get("doc_date"),
@@ -739,7 +765,7 @@ def process_source_ingestion(
 
             # Step 5: Flip status to READY
             conn.execute(
-                "UPDATE sources SET status = 'READY', error_message = NULL, updated_at = ? WHERE id = ?",
+                "UPDATE sources SET status = 'READY', progress = 100, error_message = NULL, updated_at = ? WHERE id = ?",
                 (utc_now_iso(), source_id),
             )
 

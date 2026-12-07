@@ -4,9 +4,8 @@ MemoryMesh — Unified FastAPI REST & SSE Backend (main.py)
 Strictly implements Sections 3.2, 3.3, 5.1, 5.2, 5.3, and 6 of the specification:
 1. Startup lifecycle:
    - Initializes SQLite WAL schema (`db.init_db`).
-   - Probes `http://127.0.0.1:11434/api/tags`; if unreachable, launches `ollama serve`
-     as a detached, windowless Windows process (`CREATE_NO_WINDOW | DETACHED_PROCESS`)
-     and polls until ready.
+   - Probes `http://127.0.0.1:11434/api/tags`; if unreachable, launches the headless
+     Ollama CLI server as a hidden Windows process and polls until ready.
 2. REST Endpoints (Section 6):
    - `POST /notebooks` -> 201 Created
    - `GET /notebooks/{id}/sources` -> 200 OK (with lifecycle badges & conflict summaries)
@@ -136,68 +135,57 @@ async def _is_ollama_reachable(client: httpx.AsyncClient) -> bool:
         return False
 
 
-def _find_ollama_app_or_cli() -> tuple[Optional[str], bool]:
-    """
-    Prefer Windows GUI tray binary `ollama app.exe` (zero console windows via os.startfile).
-    Fallback to `ollama.exe` CLI path. Returns (path, is_gui_app).
-    """
+def _find_ollama_cli() -> Optional[str]:
+    """Locate the headless `ollama.exe` CLI binary (never `ollama app.exe`)."""
     local_app_data = os.environ.get("LOCALAPPDATA", "")
     if local_app_data:
-        base_dir = Path(local_app_data) / "Programs" / "Ollama"
-        gui_app = base_dir / "ollama app.exe"
-        if gui_app.exists():
-            return str(gui_app), True
-        cli_exe = base_dir / "ollama.exe"
+        cli_exe = Path(local_app_data) / "Programs" / "Ollama" / "ollama.exe"
         if cli_exe.exists():
-            return str(cli_exe), False
+            return str(cli_exe)
 
-    found_cli = shutil.which("ollama")
-    if found_cli:
-        sibling_gui = Path(found_cli).parent / "ollama app.exe"
-        if sibling_gui.exists():
-            return str(sibling_gui), True
-        return found_cli, False
-
-    return None, False
+    return shutil.which("ollama")
 
 
 async def ensure_ollama_running(max_wait_seconds: float = 20.0) -> None:
     """
-    Probe `http://127.0.0.1:11434/api/tags`. If unreachable, launch `ollama app.exe`
-    via Windows Shell (`os.startfile`) so zero CMD windows flash.
+    Probe `http://127.0.0.1:11434/api/tags`. If unreachable, start `ollama.exe serve`
+    as a hidden background CLI process without opening the Ollama GUI app or flashing
+    a console window.
     """
     async with httpx.AsyncClient() as client:
         if await _is_ollama_reachable(client):
             logger.info("Ollama inference server reachable at %s", OLLAMA_BASE_URL)
             return
 
-        target_path, is_gui_app = _find_ollama_app_or_cli()
-        if not target_path:
-            logger.warning("Ollama installation not found. Start Ollama manually.")
+        cli_path = _find_ollama_cli()
+        if not cli_path:
+            logger.warning("ollama.exe not found. Start Ollama manually.")
             return
 
-        logger.info("Launching Ollama background daemon (%s)...", target_path)
+        logger.info("Starting headless background Ollama server (%s)...", cli_path)
         try:
-            if sys.platform == "win32" and is_gui_app:
-                os.startfile(target_path)
-            else:
-                # Never combine CREATE_NO_WINDOW with DETACHED_PROCESS on Windows
-                subprocess.Popen(
-                    [target_path, "serve"],
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                    stdin=subprocess.DEVNULL,
-                    creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0,
-                )
+            kwargs: dict[str, Any] = {
+                "stdout": subprocess.DEVNULL,
+                "stderr": subprocess.DEVNULL,
+                "stdin": subprocess.DEVNULL,
+            }
+            if sys.platform == "win32":
+                si = subprocess.STARTUPINFO()
+                si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+                si.wShowWindow = 0
+                kwargs["startupinfo"] = si
+                kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
+
+            subprocess.Popen([cli_path, "serve"], **kwargs)
         except Exception as exc:
-            logger.warning("Failed to auto-launch Ollama: %s", exc)
+            logger.warning("Failed to start headless Ollama server: %s", exc)
             return
 
         deadline = time.perf_counter() + max_wait_seconds
         while time.perf_counter() < deadline:
             await asyncio.sleep(0.5)
             if await _is_ollama_reachable(client):
-                logger.info("Ollama server started and ready.")
+                logger.info("Headless Ollama server started and ready.")
                 return
 
         logger.warning("Timed out waiting for Ollama HTTP API after %.1fs.", max_wait_seconds)
@@ -211,6 +199,9 @@ async def lifespan(app: FastAPI):
         cols = {r["name"] for r in conn.execute("PRAGMA table_info(notebooks)").fetchall()}
         if "is_pinned" not in cols:
             conn.execute("ALTER TABLE notebooks ADD COLUMN is_pinned INTEGER NOT NULL DEFAULT 0;")
+        s_cols = {r["name"] for r in conn.execute("PRAGMA table_info(sources)").fetchall()}
+        if "progress" not in s_cols:
+            conn.execute("ALTER TABLE sources ADD COLUMN progress INTEGER NOT NULL DEFAULT 0;")
     logger.info("SQLite WAL + sqlite-vec database initialized at %s", DEFAULT_DB_PATH)
     await ensure_ollama_running()
     yield
@@ -446,6 +437,7 @@ def api_list_sources(notebook_id: str) -> list[dict[str, Any]]:
                 s.status,
                 s.error_message,
                 s.is_active,
+                COALESCE(s.progress, 0) AS progress,
                 s.created_at,
                 s.updated_at,
                 (SELECT COUNT(*) FROM chunks c WHERE c.source_id = s.id) AS chunk_count,
