@@ -109,7 +109,7 @@ CREATE TABLE IF NOT EXISTS sources (
     id TEXT PRIMARY KEY,
     notebook_id TEXT NOT NULL REFERENCES notebooks(id) ON DELETE CASCADE,
     title TEXT NOT NULL,
-    source_type TEXT NOT NULL,              -- 'pdf' | 'pptx' | 'csv' | 'url' | 'youtube' | 'text'
+    source_type TEXT NOT NULL,              -- 'pdf' | 'docx' | 'csv' | 'url' | 'youtube' | 'text'
     file_path TEXT,                         -- ./storage/{{notebook_id}}/{{source_id}}_{{filename}}
     source_url TEXT,
     doc_date TEXT,                          -- Optional document/version timestamp
@@ -390,6 +390,37 @@ def search_similar_chunks(
     """
 
     rows = conn.execute(sql, params).fetchall()
+    return [dict(row) for row in rows]
+
+
+def get_first_chunks_for_notebook(
+    conn: sqlite3.Connection,
+    notebook_id: str,
+) -> list[dict[str, Any]]:
+    """Return each active, ready source's first embedded chunk for cover context."""
+    rows = conn.execute(
+        """
+        SELECT
+            c.id AS chunk_id,
+            c.source_id,
+            s.title AS source_title,
+            s.source_type,
+            s.doc_date,
+            c.chunk_index,
+            c.location_label,
+            c.content,
+            NULL AS distance
+        FROM chunks c
+        JOIN sources s ON s.id = c.source_id
+        JOIN chunk_vectors cv ON cv.chunk_id = c.id
+        WHERE c.notebook_id = ?
+          AND c.chunk_index = 0
+          AND s.is_active = 1
+          AND s.status = 'READY'
+        ORDER BY s.created_at DESC, s.id
+        """,
+        (notebook_id,),
+    ).fetchall()
     return [dict(row) for row in rows]
 
 

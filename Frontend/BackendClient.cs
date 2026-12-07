@@ -119,12 +119,80 @@ public sealed class BackendClient
     public async Task<GraphResponseDto> GetGraphAsync(string notebookId)
         => await _http.GetFromJsonAsync<GraphResponseDto>($"/notebooks/{notebookId}/graph", JsonOpts) ?? new();
 
+    public async Task<SystemModelsResponseDto> GetSystemModelsAsync()
+        => await _http.GetFromJsonAsync<SystemModelsResponseDto>("/system/models", JsonOpts)
+           ?? throw new InvalidOperationException("The backend returned an empty system-model response.");
+
+    public async Task<StorageStatsDto> GetStorageStatsAsync()
+        => await _http.GetFromJsonAsync<StorageStatsDto>("/system/storage", JsonOpts)
+           ?? throw new InvalidOperationException("The backend returned an empty storage-stats response.");
+
+    public async Task ClearAllStorageAsync()
+    {
+        using var response = await _http.PostAsync("/system/storage/clear", null);
+        response.EnsureSuccessStatusCode();
+    }
+
+    public async Task UninstallModelAsync(string modelName)
+    {
+        using var response = await _http.PostAsJsonAsync(
+            "/system/models/uninstall",
+            new { model = modelName });
+        response.EnsureSuccessStatusCode();
+    }
+
+    public async Task SelectModelAsync(string modelName)
+    {
+        using var response = await _http.PostAsJsonAsync("/system/models/select", new { model = modelName });
+        response.EnsureSuccessStatusCode();
+    }
+
+    public async IAsyncEnumerable<(string Status, int Percent, double SpeedMbps, int EtaSeconds, bool Done)> PullModelStreamAsync(
+        string modelName,
+        [EnumeratorCancellation] CancellationToken ct = default)
+    {
+        using var streamClient = new HttpClient
+        {
+            BaseAddress = _http.BaseAddress,
+            Timeout = Timeout.InfiniteTimeSpan
+        };
+        using var request = new HttpRequestMessage(HttpMethod.Post, "/system/models/pull")
+        {
+            Content = JsonContent.Create(new { model = modelName })
+        };
+        request.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("text/event-stream"));
+
+        using var response = await streamClient.SendAsync(
+            request,
+            HttpCompletionOption.ResponseHeadersRead,
+            ct);
+        response.EnsureSuccessStatusCode();
+
+        await using var stream = await response.Content.ReadAsStreamAsync(ct);
+        using var reader = new StreamReader(stream);
+        while (!reader.EndOfStream && !ct.IsCancellationRequested)
+        {
+            var line = await reader.ReadLineAsync(ct);
+            if (string.IsNullOrWhiteSpace(line) || !line.StartsWith("data: ", StringComparison.Ordinal))
+                continue;
+
+            using var document = JsonDocument.Parse(line[6..]);
+            var root = document.RootElement;
+            yield return (
+                root.GetProperty("status").GetString() ?? string.Empty,
+                root.GetProperty("percent").GetInt32(),
+                root.GetProperty("speed_mbps").GetDouble(),
+                root.GetProperty("eta_seconds").GetInt32(),
+                root.GetProperty("done").GetBoolean());
+        }
+    }
+
     public async IAsyncEnumerable<SseEvent> StreamChatAsync(
         string notebookId,
         string prompt,
         [EnumeratorCancellation] CancellationToken ct)
     {
-        var payload = JsonSerializer.Serialize(new { prompt, top_k = 5 });
+        var payload = JsonSerializer.Serialize(new { prompt, top_k = 10 });
         using var req = new HttpRequestMessage(HttpMethod.Post, $"/notebooks/{notebookId}/chat/stream")
         {
             Content = new StringContent(payload, Encoding.UTF8, "application/json")

@@ -51,6 +51,13 @@ public partial class SourceItemViewModel : ObservableObject
     [JsonPropertyName("title")] public string Title { get; set; } = string.Empty;
     [JsonPropertyName("source_type")] public string SourceType { get; set; } = "text";
     [JsonPropertyName("doc_date")] public string? DocDate { get; set; }
+    [JsonPropertyName("file_size_label")] public string FileSizeLabel { get; set; } = "Unknown size";
+    [JsonPropertyName("formatted_date")] public string FormattedDate { get; set; } = string.Empty;
+
+    public string HoverTooltipText =>
+        $"File: {Title}\n" +
+        $"Added: {(string.IsNullOrWhiteSpace(FormattedDate) ? "Unknown" : FormattedDate)}\n" +
+        $"Size: {FileSizeLabel}";
 
     [ObservableProperty] [property: JsonPropertyName("status")] private string _status = "QUEUED";
     [ObservableProperty] [property: JsonPropertyName("badge")] private string _badge = "QUEUED";
@@ -192,7 +199,19 @@ public sealed class GraphNodeDto
 public partial class QATurnViewModel : ObservableObject
 {
     public int Index { get; init; }
-    public string IndexPill => $"{Index:D2} • {ShortTitle}";
+    public string IndexPill
+    {
+        get
+        {
+            var clean = (ShortTitle ?? string.Empty)
+                .Replace("\r", " ")
+                .Replace("\n", " ")
+                .Trim();
+            while (clean.Contains("  ")) clean = clean.Replace("  ", " ");
+            return $"{Index:D2} • {clean}";
+        }
+    }
+
     public string ShortTitle { get; init; } = "QUERY";
     public string Question { get; init; } = string.Empty;
 
@@ -317,6 +336,51 @@ public sealed class GraphResponseDto
     [JsonPropertyName("nodes")] public List<GraphNodeDto> Nodes { get; set; } = new();
     [JsonPropertyName("edges")] public List<GraphEdgeDto> Edges { get; set; } = new();
 }
+
+public partial class ModelOptionViewModel : ObservableObject
+{
+    [JsonPropertyName("name")] public string Name { get; set; } = string.Empty;
+    [JsonPropertyName("size_gb")] public double SizeGb { get; set; }
+    [JsonPropertyName("size_label")] public string SizeLabel { get; set; } = string.Empty;
+    [JsonPropertyName("note")] public string Note { get; set; } = string.Empty;
+    [JsonPropertyName("is_best")] public bool IsBest { get; set; }
+    [JsonPropertyName("is_recommended")] public bool IsRecommended { get; set; }
+
+    [ObservableProperty]
+    [property: JsonPropertyName("is_installed")]
+    private bool _isInstalled;
+
+    public string DisplayLabel
+    {
+        get
+        {
+            if (IsInstalled)
+                return IsBest ? $"★ {Name} (Installed)" : $"{Name} (Installed)";
+
+            return IsBest
+                ? $"★ {Name} ({SizeLabel} • Best)"
+                : $"{Name} ({SizeLabel})";
+        }
+    }
+
+    partial void OnIsInstalledChanged(bool value) => OnPropertyChanged(nameof(DisplayLabel));
+}
+
+public sealed class SystemModelsResponseDto
+{
+    [JsonPropertyName("hardware_summary")] public string HardwareSummary { get; set; } = string.Empty;
+    [JsonPropertyName("active_model")] public string ActiveModel { get; set; } = string.Empty;
+    [JsonPropertyName("embedding_model")] public string EmbeddingModel { get; set; } = "nomic-embed-text";
+    [JsonPropertyName("models")] public List<ModelOptionViewModel> Models { get; set; } = new();
+}
+
+public sealed class StorageStatsDto
+{
+    [JsonPropertyName("db_label")] public string DbLabel { get; set; } = "0 B";
+    [JsonPropertyName("uploads_label")] public string UploadsLabel { get; set; } = "0 B";
+    [JsonPropertyName("total_label")] public string TotalLabel { get; set; } = "0 B";
+}
+
 public sealed class ChatMessageDto
 {
     [JsonPropertyName("id")] public string Id { get; set; } = string.Empty;

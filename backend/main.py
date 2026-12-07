@@ -15,7 +15,7 @@ Strictly implements Sections 3.2, 3.3, 5.1, 5.2, 5.3, and 6 of the specification
    - `DELETE /sources/{id}` -> 204 No Content (cancel + SQLite/vec_chunks/file purge)
 3. Conflict-Aware SSE Q&A (`POST /notebooks/{id}/chat/stream`):
    - Embeds query (`nomic-embed-text`) & searches `vec_chunks` scoped to `notebook_id`
-     and `sources.is_active = 1` (`top_k = 5`).
+     and `sources.is_active = 1` (`top_k = 10`).
    - Enriches passages with `ACTIVE`, `SUPERSEDED`, and `CONFLICTED` claim metadata.
    - Streams `token`, `cards`, and `done` SSE events while monitoring
      `await request.is_disconnected()` for immediate cancellation.
@@ -26,8 +26,10 @@ Strictly implements Sections 3.2, 3.3, 5.1, 5.2, 5.3, and 6 of the specification
 from __future__ import annotations
 
 import asyncio
+import ctypes
 import json
 import logging
+import math
 import os
 import re
 import shutil
@@ -36,6 +38,7 @@ import sys
 import time
 import uuid
 from contextlib import asynccontextmanager
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, AsyncGenerator, Optional
 
@@ -62,12 +65,14 @@ from db import (
     db_session,
     delete_notebook_cascade,
     delete_source_cascade,
+    get_connection,
+    get_first_chunks_for_notebook,
     init_db,
     search_similar_chunks,
     utc_now_iso,
 )
+import ingest as ingest_module
 from ingest import (
-    CHAT_MODEL,
     OLLAMA_BASE_URL,
     embed_texts_batch,
     process_source_ingestion,
@@ -82,11 +87,167 @@ logger = logging.getLogger("memorymesh.api")
 STORAGE_ROOT = Path("./storage")
 ALLOWED_UPLOAD_EXTENSIONS = {
     ".pdf": "pdf",
-    ".pptx": "pptx",
+    ".docx": "docx",
     ".csv": "csv",
     ".txt": "text",
     ".md": "text",
 }
+
+
+def _format_size(num_bytes: int) -> str:
+    if num_bytes <= 0:
+        return "Web / Text source"
+    size = float(num_bytes)
+    for unit in ("B", "KB", "MB", "GB"):
+        if size < 1024.0:
+            return f"{int(size)} B" if unit == "B" else f"{size:.1f} {unit}"
+        size /= 1024.0
+    return f"{size:.1f} TB"
+
+
+def _format_storage_size(num_bytes: int) -> str:
+    return _format_size(num_bytes) if num_bytes > 0 else "0 B"
+
+
+def _get_dir_size_bytes(folder: Path) -> int:
+    if not folder.exists():
+        return 0
+
+    total = 0
+
+    def raise_walk_error(error: OSError) -> None:
+        raise error
+
+    for root, _, filenames in os.walk(folder, onerror=raise_walk_error):
+        for filename in filenames:
+            path = Path(root) / filename
+            if path.is_symlink():
+                continue
+            try:
+                total += path.stat().st_size
+            except FileNotFoundError:
+                continue
+    return total
+
+
+def _get_database_size_bytes(db_path: Path) -> int:
+    total = 0
+    for candidate in (
+        db_path,
+        Path(f"{db_path}-wal"),
+        Path(f"{db_path}-shm"),
+        Path(f"{db_path}-journal"),
+    ):
+        try:
+            total += candidate.stat().st_size
+        except FileNotFoundError:
+            continue
+    return total
+
+
+def _size_from_paths(paths: list[Any], project_root: Path) -> int:
+    for candidate in paths:
+        if not candidate or str(candidate).lower().startswith(("http://", "https://")):
+            continue
+        path = Path(str(candidate))
+        paths_to_check = [path]
+        if not path.is_absolute():
+            paths_to_check.append(project_root / path)
+        for path_to_check in paths_to_check:
+            try:
+                if path_to_check.is_file():
+                    size_bytes = path_to_check.stat().st_size
+                    if size_bytes > 0:
+                        return size_bytes
+            except OSError:
+                continue
+    return 0
+
+
+def enrich_source_metadata(src: dict[str, Any]) -> dict[str, Any]:
+    size_bytes = 0
+    for key in ("file_size_bytes", "size_bytes", "file_size"):
+        try:
+            size_bytes = int(src.get(key) or 0)
+        except (TypeError, ValueError):
+            continue
+        if size_bytes > 0:
+            break
+
+    project_root = Path(__file__).resolve().parent.parent
+    storage_dir = project_root / "storage"
+    if size_bytes <= 0:
+        candidate_paths = [
+            src.get("storage_path"),
+            src.get("file_path"),
+            src.get("source_path"),
+            src.get("path"),
+            src.get("uri"),
+        ]
+        size_bytes = _size_from_paths(candidate_paths, project_root)
+
+    if size_bytes <= 0:
+        title = str(src.get("title") or src.get("filename") or "").strip()
+        if title:
+            filename = Path(title).name
+            notebook_id = str(src.get("notebook_id") or "").strip()
+            source_id = str(src.get("id") or "").strip()
+            notebook_storage = storage_dir / notebook_id if notebook_id else storage_dir
+            candidate_paths.extend(
+                [
+                    storage_dir / filename,
+                    notebook_storage / filename,
+                ]
+            )
+            if source_id and notebook_id:
+                candidate_paths.append(
+                    notebook_storage / f"{source_id}_{filename}"
+                )
+            try:
+                if notebook_storage.is_dir():
+                    candidate_paths.extend(
+                        path
+                        for path in notebook_storage.iterdir()
+                        if path.is_file() and path.name.endswith(filename)
+                    )
+                elif storage_dir.is_dir():
+                    for notebook_dir in storage_dir.iterdir():
+                        if notebook_dir.is_dir():
+                            candidate_paths.extend(
+                                path
+                                for path in notebook_dir.iterdir()
+                                if path.is_file() and path.name.endswith(filename)
+                            )
+            except OSError as exc:
+                logger.warning(
+                    "Could not search storage for source %s: %s",
+                    src.get("id", title),
+                    exc,
+                )
+            size_bytes = _size_from_paths(candidate_paths, project_root)
+
+    raw_date = str(
+        src.get("created_at")
+        or src.get("updated_at")
+        or src.get("doc_date")
+        or ""
+    ).strip()
+    formatted_date = raw_date[:10] if len(raw_date) >= 10 else "Unknown date"
+    try:
+        normalized = raw_date.replace(" ", "T")
+        created_at = datetime.fromisoformat(normalized.replace("Z", "+00:00"))
+        if created_at.tzinfo is None:
+            created_at = created_at.replace(tzinfo=timezone.utc)
+        local_date = created_at.astimezone()
+    except (ValueError, OverflowError, OSError):
+        pass
+    else:
+        formatted_date = local_date.strftime("%d %b %Y, %I:%M %p")
+
+    src["file_size_bytes"] = size_bytes
+    src["file_size_label"] = _format_size(size_bytes)
+    src["formatted_date"] = formatted_date
+    return src
 
 
 # ---------------------------------------------------------------------------
@@ -119,7 +280,11 @@ class ToggleSourceRequest(BaseModel):
 
 class ChatStreamRequest(BaseModel):
     prompt: str = Field(..., min_length=1)
-    top_k: int = Field(default=5, ge=1, le=10)
+    top_k: int = Field(default=10, ge=1, le=10)
+
+
+class SelectModelRequest(BaseModel):
+    model: str = Field(..., min_length=1)
 
 
 # ---------------------------------------------------------------------------
@@ -226,6 +391,88 @@ app.add_middleware(
 # ---------------------------------------------------------------------------
 
 
+def _detect_hardware_and_recommendations() -> dict[str, Any]:
+    """Inspect hardware and recommend local Ollama chat models with download sizes."""
+    gpu_name = "Integrated / CPU Only"
+    vram_mb = 0
+    try:
+        output = subprocess.check_output(
+            [
+                "nvidia-smi",
+                "--query-gpu=name,memory.total",
+                "--format=csv,noheader,nounits",
+            ],
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=3,
+        ).strip()
+        if output:
+            parts = [part.strip() for part in output.splitlines()[0].split(",")]
+            gpu_name = parts[0]
+            vram_mb = int(float(parts[1]))
+    except (OSError, subprocess.SubprocessError, ValueError, IndexError):
+        logger.debug("NVIDIA GPU detection unavailable; using CPU recommendations.")
+
+    class MemoryStatusEx(ctypes.Structure):
+        _fields_ = [
+            ("dwLength", ctypes.c_ulong),
+            ("dwMemoryLoad", ctypes.c_ulong),
+            ("ullTotalPhys", ctypes.c_ulonglong),
+            ("ullAvailPhys", ctypes.c_ulonglong),
+            ("ullTotalPageFile", ctypes.c_ulonglong),
+            ("ullAvailPageFile", ctypes.c_ulonglong),
+            ("ullTotalVirtual", ctypes.c_ulonglong),
+            ("ullAvailVirtual", ctypes.c_ulonglong),
+            ("sullAvailExtendedVirtual", ctypes.c_ulonglong),
+        ]
+
+    ram_gb = 0.0
+    memory_status = MemoryStatusEx()
+    memory_status.dwLength = ctypes.sizeof(MemoryStatusEx)
+    try:
+        if not ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(memory_status)):
+            raise OSError("GlobalMemoryStatusEx failed.")
+        ram_gb = round(memory_status.ullTotalPhys / (1024**3), 1)
+    except (AttributeError, OSError) as exc:
+        logger.warning("System RAM detection unavailable: %s", exc)
+
+    vram_gb = round(vram_mb / 1024, 1)
+    if vram_mb >= 7500:
+        best_model = "qwen2.5:7b"
+        candidates = [
+            ("qwen2.5:7b", 4.7, "Best for your GPU • Strongest reasoning & citations"),
+            ("llama3.2:3b", 2.0, "Fast & lightweight • Instant responses"),
+            ("gemma2:9b", 5.4, "High accuracy • Fits 8 GB+ VRAM"),
+            ("llama3.2:1b", 1.3, "Ultra-fast • Minimal VRAM footprint"),
+        ]
+    elif vram_mb >= 3800:
+        best_model = "llama3.2:3b"
+        candidates = [
+            ("llama3.2:3b", 2.0, "Best for your GPU • Balanced speed & quality"),
+            ("phi3.5:3.8b", 2.2, "Compact reasoning • Fits 4–6 GB VRAM"),
+            ("llama3.2:1b", 1.3, "Ultra-fast • Low VRAM usage"),
+        ]
+    else:
+        best_model = "llama3.2:1b"
+        candidates = [
+            ("llama3.2:1b", 1.3, "Best for CPU / low VRAM • Smooth local speed"),
+            ("gemma2:2b", 1.6, "Compact alternative • Good text synthesis"),
+            ("llama3.2:3b", 2.0, "Higher quality • Slower on CPU"),
+        ]
+
+    hardware_summary = (
+        f"{gpu_name} ({vram_gb} GB VRAM, {ram_gb} GB RAM)"
+        if vram_mb > 0
+        else f"CPU Mode ({ram_gb} GB System RAM)"
+    )
+    return {
+        "hardware_summary": hardware_summary,
+        "best_model": best_model,
+        "embedding_model": ingest_module.EMBED_MODEL,
+        "candidates": candidates,
+    }
+
+
 def _sanitize_filename(filename: str) -> str:
     safe = Path(filename).name
     safe = re.sub(r"[^A-Za-z0-9._-]+", "_", safe).strip("._")
@@ -270,6 +517,306 @@ def _compute_source_badge(
 # ---------------------------------------------------------------------------
 # Section 6 REST Endpoints
 # ---------------------------------------------------------------------------
+
+
+@app.get("/system/models")
+async def api_list_system_models() -> dict[str, Any]:
+    """Return recommended chat models, download sizes, and locally installed models."""
+    hardware = _detect_hardware_and_recommendations()
+    installed: set[str] = set()
+    try:
+        async with httpx.AsyncClient(timeout=5.0) as client:
+            response = await client.get(f"{OLLAMA_BASE_URL}/api/tags")
+            response.raise_for_status()
+            for model in response.json().get("models", []):
+                name = model.get("name", "")
+                if name:
+                    installed.add(name)
+                    if name.endswith(":latest"):
+                        installed.add(name[:-7])
+    except (httpx.HTTPError, ValueError) as exc:
+        logger.warning("Unable to list locally installed Ollama models: %s", exc)
+
+    models: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for name, size_gb, note in hardware["candidates"]:
+        seen.add(name)
+        models.append({
+            "name": name,
+            "size_gb": size_gb,
+            "size_label": f"{size_gb:.1f} GB",
+            "note": note,
+            "is_best": name == hardware["best_model"],
+            "is_recommended": True,
+            "is_installed": name in installed,
+        })
+
+    for name in sorted(installed):
+        if name in seen or ingest_module.EMBED_MODEL in name:
+            continue
+        models.append({
+            "name": name,
+            "size_gb": 0.0,
+            "size_label": "Installed",
+            "note": "Already installed locally in Ollama",
+            "is_best": False,
+            "is_recommended": False,
+            "is_installed": True,
+        })
+
+    return {
+        "hardware_summary": hardware["hardware_summary"],
+        "active_model": ingest_module.CHAT_MODEL,
+        "embedding_model": ingest_module.EMBED_MODEL,
+        "models": models,
+    }
+
+
+@app.get("/system/storage")
+def api_get_storage_stats() -> dict[str, Any]:
+    """Return the on-disk size of the SQLite database and uploaded files."""
+    db_path = Path(DEFAULT_DB_PATH).resolve()
+    storage_dir = STORAGE_ROOT.resolve()
+    try:
+        db_bytes = _get_database_size_bytes(db_path)
+        uploads_bytes = _get_dir_size_bytes(storage_dir)
+    except OSError as exc:
+        logger.exception("Unable to calculate local storage usage.")
+        raise HTTPException(
+            status_code=500,
+            detail="Unable to calculate local storage usage.",
+        ) from exc
+
+    total_bytes = db_bytes + uploads_bytes
+    return {
+        "db_bytes": db_bytes,
+        "uploads_bytes": uploads_bytes,
+        "total_bytes": total_bytes,
+        "db_label": _format_storage_size(db_bytes),
+        "uploads_label": _format_storage_size(uploads_bytes),
+        "total_label": _format_storage_size(total_bytes),
+    }
+
+
+@app.post("/system/storage/clear")
+def api_clear_all_storage() -> dict[str, Any]:
+    """Delete every notebook, vector, message, and uploaded file."""
+    with db_session(DEFAULT_DB_PATH) as conn:
+        notebook_ids = [
+            row["id"]
+            for row in conn.execute("SELECT id FROM notebooks").fetchall()
+        ]
+        for notebook_id in notebook_ids:
+            delete_notebook_cascade(conn, notebook_id)
+        conn.execute("DELETE FROM vec_chunks")
+
+    storage_dir = STORAGE_ROOT.resolve()
+    cleanup_errors: list[OSError] = []
+    if storage_dir.exists():
+        for child in storage_dir.iterdir():
+            try:
+                if child.is_symlink() or child.is_file():
+                    child.unlink()
+                elif child.is_dir():
+                    shutil.rmtree(child)
+            except OSError as exc:
+                cleanup_errors.append(exc)
+
+    if cleanup_errors:
+        for exc in cleanup_errors:
+            logger.error("Unable to remove uploaded storage content: %s", exc)
+        raise HTTPException(
+            status_code=500,
+            detail=f"Database data was cleared, but {len(cleanup_errors)} storage item(s) could not be removed.",
+        )
+
+    connection = get_connection(DEFAULT_DB_PATH)
+    try:
+        connection.execute("VACUUM")
+        checkpoint = connection.execute(
+            "PRAGMA wal_checkpoint(TRUNCATE)"
+        ).fetchone()
+        if checkpoint and checkpoint[0]:
+            logger.warning(
+                "Storage was cleared, but SQLite WAL checkpoint is busy."
+            )
+    finally:
+        connection.close()
+
+    return {"status": "cleared"}
+
+
+@app.post("/system/models/select")
+def api_select_chat_model(payload: SelectModelRequest) -> dict[str, str]:
+    """Switch the active chat model without changing the locked embedding model."""
+    model_name = payload.model.strip()
+    if not model_name:
+        raise HTTPException(status_code=422, detail="Model name cannot be blank.")
+    if _is_embedding_model(model_name):
+        raise HTTPException(status_code=422, detail="The embedding model cannot be selected as a chat model.")
+
+    ingest_module.CHAT_MODEL = model_name
+    return {"active_model": ingest_module.CHAT_MODEL, "embedding_model": ingest_module.EMBED_MODEL}
+
+
+@app.post("/system/models/uninstall")
+async def api_uninstall_ollama_model(payload: SelectModelRequest) -> dict[str, str]:
+    """Uninstall an Ollama model, retaining the mandatory RAG embedding model."""
+    model_name = payload.model.strip()
+    if not model_name:
+        raise HTTPException(status_code=422, detail="Model name cannot be blank.")
+    if _is_embedding_model(model_name):
+        raise HTTPException(
+            status_code=400,
+            detail="nomic-embed-text is required for RAG embeddings and cannot be uninstalled.",
+        )
+
+    active_model = ingest_module.CHAT_MODEL
+    fallback_model: Optional[str] = None
+    if _normalize_ollama_model_name(model_name) == _normalize_ollama_model_name(active_model):
+        try:
+            async with httpx.AsyncClient(timeout=15.0) as client:
+                tags_response = await client.get(f"{OLLAMA_BASE_URL}/api/tags")
+                tags_response.raise_for_status()
+            fallback_model = next(
+                (
+                    model.get("name", "")
+                    for model in tags_response.json().get("models", [])
+                    if model.get("name")
+                    and _normalize_ollama_model_name(model["name"])
+                    != _normalize_ollama_model_name(model_name)
+                    and not _is_embedding_model(model["name"])
+                ),
+                None,
+            )
+        except (httpx.HTTPError, ValueError) as exc:
+            logger.exception("Unable to choose an Ollama fallback before uninstall.")
+            raise HTTPException(
+                status_code=503,
+                detail="Unable to inspect installed models before uninstalling the active model.",
+            ) from exc
+
+        if fallback_model is None:
+            raise HTTPException(
+                status_code=409,
+                detail="Install another chat model before uninstalling the active model.",
+            )
+
+    try:
+        async with httpx.AsyncClient(timeout=15.0) as client:
+            response = await client.request(
+                "DELETE",
+                f"{OLLAMA_BASE_URL}/api/delete",
+                json={"name": model_name},
+            )
+    except httpx.HTTPError as exc:
+        logger.exception("Unable to uninstall Ollama model %s.", model_name)
+        raise HTTPException(
+            status_code=503,
+            detail=f"Unable to reach Ollama to uninstall '{model_name}'.",
+        ) from exc
+
+    if response.status_code not in (200, 404):
+        raise HTTPException(status_code=response.status_code, detail=response.text)
+    if fallback_model is not None:
+        ingest_module.CHAT_MODEL = fallback_model
+
+    return {"uninstalled": model_name}
+
+
+@app.post("/system/models/pull")
+async def api_pull_ollama_model(payload: SelectModelRequest) -> StreamingResponse:
+    """Stream Ollama model download progress and transfer rate as server-sent events."""
+    model_name = payload.model.strip()
+    if not model_name:
+        raise HTTPException(status_code=422, detail="Model name cannot be blank.")
+    if _is_embedding_model(model_name):
+        raise HTTPException(status_code=422, detail="The embedding model cannot be selected as a chat model.")
+
+    async def event_stream() -> AsyncGenerator[str, None]:
+        last_bytes = 0
+        last_time = time.perf_counter()
+        speed_mbps = 0.0
+        speed_bytes_per_second = 0.0
+        completed_successfully = False
+
+        try:
+            async with httpx.AsyncClient(timeout=None) as client:
+                async with client.stream(
+                    "POST",
+                    f"{OLLAMA_BASE_URL}/api/pull",
+                    json={"name": model_name, "stream": True},
+                ) as response:
+                    response.raise_for_status()
+                    async for line in response.aiter_lines():
+                        if not line.strip():
+                            continue
+                        chunk = json.loads(line)
+                        if chunk.get("error"):
+                            raise RuntimeError(str(chunk["error"]))
+
+                        total = int(chunk.get("total") or 0)
+                        completed = int(chunk.get("completed") or 0)
+                        status_text = str(chunk.get("status", "downloading"))
+                        now = time.perf_counter()
+                        elapsed = now - last_time
+                        is_success = status_text == "success"
+                        if not is_success and elapsed < 0.30:
+                            continue
+
+                        if elapsed > 0:
+                            if completed >= last_bytes:
+                                byte_delta = completed - last_bytes
+                                if byte_delta > 0:
+                                    speed_bytes_per_second = byte_delta / elapsed
+                                    speed_mbps = speed_bytes_per_second / (1024 * 1024)
+                                last_bytes = completed
+                            last_time = now
+
+                        completed_successfully = completed_successfully or is_success
+                        percent = int((completed / total) * 100) if total > 0 else 0
+                        if is_success:
+                            percent = 100
+                        remaining_bytes = max(0, total - completed)
+                        eta_seconds = (
+                            math.ceil(remaining_bytes / speed_bytes_per_second)
+                            if total > 0 and speed_bytes_per_second > 0 and not is_success
+                            else 0
+                        )
+                        event = {
+                            "status": status_text,
+                            "percent": percent,
+                            "speed_mbps": round(speed_mbps, 1),
+                            "eta_seconds": eta_seconds,
+                            "done": is_success,
+                        }
+                        yield f"data: {json.dumps(event)}\n\n"
+
+            if not completed_successfully:
+                raise RuntimeError("Ollama ended the model pull without reporting success.")
+            ingest_module.CHAT_MODEL = model_name
+        except (httpx.HTTPError, json.JSONDecodeError, TypeError, ValueError, RuntimeError) as exc:
+            logger.warning("Failed to pull Ollama model '%s': %s", model_name, exc)
+            event = {
+                "status": f"Error: {exc}",
+                "percent": 0,
+                "speed_mbps": 0,
+                "eta_seconds": 0,
+                "done": True,
+            }
+            yield f"data: {json.dumps(event)}\n\n"
+
+    return StreamingResponse(event_stream(), media_type="text/event-stream")
+
+
+def _is_embedding_model(model_name: str) -> bool:
+    return model_name == ingest_module.EMBED_MODEL or model_name.startswith(
+        f"{ingest_module.EMBED_MODEL}:"
+    )
+
+
+def _normalize_ollama_model_name(model_name: str) -> str:
+    return model_name[:-7] if model_name.endswith(":latest") else model_name
 
 
 @app.post("/notebooks", status_code=status.HTTP_201_CREATED)
@@ -366,7 +913,7 @@ async def api_auto_title_notebook(
             resp = await client.post(
                 f"{OLLAMA_BASE_URL}/api/chat",
                 json={
-                    "model": CHAT_MODEL,
+                    "model": ingest_module.CHAT_MODEL,
                     "stream": False,
                     "keep_alive": "30m",
                     "options": {"temperature": 0.2, "num_predict": 24},
@@ -432,6 +979,7 @@ def api_list_sources(notebook_id: str) -> list[dict[str, Any]]:
                 s.title,
                 s.source_type,
                 s.file_path,
+                s.file_path,
                 s.source_url,
                 s.doc_date,
                 s.status,
@@ -462,6 +1010,8 @@ def api_list_sources(notebook_id: str) -> list[dict[str, Any]]:
                 rejected_count=item["rejected_count"],
                 active_count=item["active_claim_count"],
             )
+            enrich_source_metadata(item)
+            item.pop("file_path", None)
             results.append(item)
         return results
 
@@ -558,6 +1108,7 @@ async def api_upload_source(
         )
 
     background_tasks.add_task(process_source_ingestion, source_id, DEFAULT_DB_PATH)
+    enrich_source_metadata(src)
     return {"source_id": src["id"], "status": "QUEUED", "source": src}
 
 
@@ -813,7 +1364,11 @@ def _build_provenance_cards(
                 "source_title": s_title,
                 "location_label": ch["location_label"],
                 "doc_date": ch.get("doc_date"),
-                "distance": round(float(ch["distance"]), 4),
+                "distance": (
+                    round(float(ch["distance"]), 4)
+                    if ch.get("distance") is not None
+                    else None
+                ),
                 "excerpt": ch["content"],
             }
         )
@@ -894,6 +1449,15 @@ async def api_chat_stream(
                     query_embedding=query_embedding,
                     top_k=payload.top_k,
                 )
+                first_chunks = get_first_chunks_for_notebook(conn, notebook_id)
+                seen_chunk_ids = {
+                    chunk["chunk_id"] for chunk in retrieved_chunks
+                }
+                retrieved_chunks = [
+                    chunk
+                    for chunk in first_chunks
+                    if chunk["chunk_id"] not in seen_chunk_ids
+                ] + retrieved_chunks
                 vec_search_ms = (time.perf_counter() - t1) * 1000.0
 
                 t2 = time.perf_counter()
@@ -919,7 +1483,7 @@ async def api_chat_stream(
                     "POST",
                     f"{OLLAMA_BASE_URL}/api/chat",
                     json={
-                        "model": CHAT_MODEL,
+                        "model": ingest_module.CHAT_MODEL,
                         "stream": True,
                         "keep_alive": "10m",
                         "options": {"temperature": 0.2},

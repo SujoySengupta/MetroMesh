@@ -4,12 +4,12 @@ MemoryMesh — Ingestion, Embedding & Claim Conflict Engine (ingest.py)
 Strictly implements Section 5.1 & Section 7 of the specification:
 1. Format-specific extraction with provenance labels:
    - PDF (`pymupdf` / `fitz`): `Page {n}`
-   - PPTX (`python-pptx`): `Slide {n}`
+   - DOCX (WordprocessingML): `Paragraph {n}`
    - CSV (`pandas`): `Row {n}`
    - Web URL (`trafilatura`): `Section {n}`
    - YouTube (`youtube-transcript-api`): `MM:SS`
    - Plain Text / Markdown (`text`): `Section {n}`
-2. Overlapping chunking via `RecursiveCharacterTextSplitter` (~600 chars, ~100 overlap).
+2. Overlapping chunking via `RecursiveCharacterTextSplitter` (~1,400 chars, ~150 overlap).
 3. Batched embedding via Ollama (`nomic-embed-text`) with `cancel_requested` checks
    between batches so deleted files abort immediately.
 4. Atomic SQLite + `sqlite-vec` insertion via `db.insert_chunk_with_embedding`.
@@ -21,20 +21,24 @@ Strictly implements Section 5.1 & Section 7 of the specification:
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
+import time
 import uuid
+import zipfile
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Optional
 from urllib.parse import parse_qs, urlparse
+import xml.etree.ElementTree as ET
 
 import fitz  # pymupdf
 import httpx
 import pandas as pd
 import trafilatura
+import yt_dlp
 from langchain_text_splitters import RecursiveCharacterTextSplitter
-from pptx import Presentation
 from youtube_transcript_api import YouTubeTranscriptApi
 
 from db import (
@@ -46,12 +50,15 @@ from db import (
 )
 
 OLLAMA_BASE_URL = os.getenv("OLLAMA_BASE_URL", "http://127.0.0.1:11434")
-EMBED_MODEL = os.getenv("OLLAMA_EMBED_MODEL", "nomic-embed-text")
+EMBED_MODEL = "nomic-embed-text"
 CHAT_MODEL = os.getenv("OLLAMA_CHAT_MODEL", "qwen2.5-coder:7b")
+logger = logging.getLogger(__name__)
 
-CHUNK_SIZE = 600
-CHUNK_OVERLAP = 100
-EMBED_BATCH_SIZE = 16
+CHUNK_SIZE = 1400
+CHUNK_OVERLAP = 150
+DOCX_CHUNK_SIZE = 1800
+DOCX_CHUNK_OVERLAP = 250
+YOUTUBE_ENGLISH_LANGUAGES = ("en", "en-US", "en-IN", "en-GB")
 
 
 class IngestionCancelledError(Exception):
@@ -61,6 +68,20 @@ class IngestionCancelledError(Exception):
 # ---------------------------------------------------------------------------
 # 1. Format-Specific Extractors (Section 5.1 Step 2)
 # ---------------------------------------------------------------------------
+
+
+def _replace_control_characters(text: str) -> str:
+    return re.sub(
+        r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]",
+        " ",
+        text.replace("\xa0", " "),
+    )
+
+
+def _sanitize_for_embedding(text: str, max_chars: int = 1800) -> str:
+    cleaned = _replace_control_characters(text)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    return cleaned[:max_chars]
 
 
 def extract_pdf(file_path: str | Path) -> list[dict[str, str]]:
@@ -76,35 +97,71 @@ def extract_pdf(file_path: str | Path) -> list[dict[str, str]]:
     return records
 
 
-def extract_pptx(file_path: str | Path) -> list[dict[str, str]]:
-    """Extract slide shapes and speaker notes using python-pptx (`Slide {n}`)."""
-    prs = Presentation(str(file_path))
-    records: list[dict[str, str]] = []
-    for idx, slide in enumerate(prs.slides, start=1):
-        parts: list[str] = []
-        for shape in slide.shapes:
-            if shape.has_text_frame:
-                text_frame = getattr(shape, "text_frame", None)
-                t = text_frame.text.strip() if text_frame is not None else ""
-                if t:
-                    parts.append(t)
-            table = getattr(shape, "table", None)
-            if table is not None:
-                for row in table.rows:
-                    row_txt = " | ".join(
-                        cell.text.strip() for cell in row.cells if cell.text.strip()
-                    )
-                    if row_txt:
-                        parts.append(row_txt)
-        if slide.has_notes_slide and slide.notes_slide.notes_text_frame:
-            notes = slide.notes_slide.notes_text_frame.text.strip()
-            if notes:
-                parts.append(f"Notes: {notes}")
+def extract_docx_text(file_path: str | Path) -> str:
+    """Extract paragraphs, tables, headers, and footers from a DOCX."""
+    path = Path(file_path)
+    if path.suffix.lower() == ".doc":
+        raise ValueError(
+            "Legacy binary .doc format is not supported. "
+            "Please save as .docx in Word and re-upload."
+        )
 
-        combined = "\n".join(parts).strip()
-        if combined:
-            records.append({"text": combined, "location_label": f"Slide {idx}"})
-    return records
+    word_namespace = (
+        "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
+    )
+    text_blocks: list[str] = []
+    try:
+        with zipfile.ZipFile(path, "r") as archive:
+            names = archive.namelist()
+            if "word/document.xml" not in names:
+                raise ValueError(
+                    "Invalid .docx archive: missing word/document.xml."
+                )
+            xml_targets = [
+                name
+                for name in names
+                if name == "word/document.xml"
+                or (
+                    name.startswith(("word/header", "word/footer"))
+                    and name.endswith(".xml")
+                )
+            ]
+            xml_targets.sort(
+                key=lambda name: (name != "word/document.xml", name)
+            )
+
+            for xml_name in xml_targets:
+                root = ET.fromstring(archive.read(xml_name))
+                for paragraph in root.iter(f"{word_namespace}p"):
+                    runs = [
+                        text_node.text
+                        for text_node in paragraph.iter(f"{word_namespace}t")
+                        if text_node.text
+                    ]
+                    line = "".join(runs).replace("\xa0", " ").strip()
+                    if line:
+                        text_blocks.append(line)
+    except zipfile.BadZipFile as exc:
+        raise ValueError(f"Invalid or corrupted .docx archive: {exc}") from exc
+    except ET.ParseError as exc:
+        raise ValueError(f"Invalid or corrupted .docx XML: {exc}") from exc
+
+    combined = "\n".join(text_blocks).strip()
+    if not combined:
+        raise ValueError("No readable text found in the Word document.")
+    return combined
+
+
+def extract_docx(file_path: str | Path) -> list[dict[str, str]]:
+    """Extract DOCX paragraphs with paragraph provenance labels."""
+    return [
+        {"text": paragraph, "location_label": f"Paragraph {number}"}
+        for number, paragraph in enumerate(
+            extract_docx_text(file_path).splitlines(),
+            start=1,
+        )
+        if paragraph.strip()
+    ]
 
 
 def extract_csv(file_path: str | Path) -> list[dict[str, str]]:
@@ -149,23 +206,172 @@ def extract_url(source_url: str) -> list[dict[str, str]]:
     return records
 
 
-def _parse_youtube_video_id(url: str) -> str:
-    """Extract 11-character YouTube video ID from standard, short, or embed URLs."""
-    parsed = urlparse(url)
-    host = parsed.netloc.lower()
-    if "youtu.be" in host:
-        vid = parsed.path.lstrip("/").split("/")[0]
-        if vid:
-            return vid
-    if "youtube.com" in host:
+def _extract_youtube_video_id(url: str) -> Optional[str]:
+    """Extract a video ID from standard, short, shorts, embed, and live URLs."""
+    parsed = urlparse(url.strip())
+    host = (parsed.hostname or "").lower()
+    if host == "youtu.be" or host.endswith(".youtu.be"):
+        return parsed.path.lstrip("/").split("/")[0] or None
+    if (
+        host == "youtube.com"
+        or host.endswith(".youtube.com")
+        or host == "youtube-nocookie.com"
+    ):
         if parsed.path == "/watch":
-            qs = parse_qs(parsed.query)
-            if "v" in qs and qs["v"]:
-                return qs["v"][0]
-        parts = [p for p in parsed.path.split("/") if p]
-        if len(parts) >= 2 and parts[0] in ("embed", "shorts", "v"):
-            return parts[1]
-    raise ValueError(f"Could not extract YouTube video ID from URL: {url}")
+            return parse_qs(parsed.query).get("v", [None])[0]
+        for prefix in ("/shorts/", "/embed/", "/live/", "/v/"):
+            if parsed.path.startswith(prefix):
+                return parsed.path[len(prefix):].split("/")[0] or None
+    return None
+
+
+def _fetch_youtube_metadata(source_url: str, video_id: str) -> tuple[str, str]:
+    fallback_title = f"YouTube Video ({video_id})"
+    title = fallback_title
+    description = ""
+    try:
+        options = {
+            "quiet": True,
+            "no_warnings": True,
+            "skip_download": True,
+            "noplaylist": True,
+            "socket_timeout": 8,
+        }
+        with yt_dlp.YoutubeDL(options) as youtube_dl:
+            info = youtube_dl.extract_info(source_url, download=False)
+        if isinstance(info, dict):
+            title = str(info.get("title") or title).strip()
+            description = str(info.get("description") or "").strip()
+    except Exception as exc:
+        logger.warning(
+            "yt-dlp metadata lookup failed for video %s: %s", video_id, exc
+        )
+
+    if description:
+        return title, description
+
+    try:
+        response = httpx.get(
+            "https://www.youtube.com/oembed",
+            params={
+                "url": f"https://www.youtube.com/watch?v={video_id}",
+                "format": "json",
+            },
+            timeout=8.0,
+        )
+        response.raise_for_status()
+        title = str(response.json().get("title") or title).strip()
+    except (httpx.HTTPError, ValueError) as exc:
+        logger.warning("YouTube oEmbed lookup failed for video %s: %s", video_id, exc)
+
+    try:
+        response = httpx.get(source_url, timeout=8.0, follow_redirects=True)
+        response.raise_for_status()
+        metadata = trafilatura.extract_metadata(response.text)
+        if metadata:
+            if title == fallback_title and metadata.title:
+                title = metadata.title.strip()
+            description = (metadata.description or "").strip()
+    except Exception as exc:
+        logger.warning(
+            "YouTube page metadata lookup failed for video %s: %s", video_id, exc
+        )
+
+    return title or fallback_title, description
+
+
+def _fetch_youtube_snippets(video_id: str) -> list[Any]:
+    api = YouTubeTranscriptApi()
+    transcript_list = None
+    listing_error: Optional[Exception] = None
+
+    if hasattr(api, "list"):
+        try:
+            transcript_list = api.list(video_id)
+        except Exception as exc:
+            listing_error = exc
+    elif hasattr(YouTubeTranscriptApi, "list_transcripts"):
+        try:
+            transcript_list = YouTubeTranscriptApi.list_transcripts(video_id)
+        except Exception as exc:
+            listing_error = exc
+
+    if transcript_list is not None:
+        lookup_errors: list[Exception] = []
+        for method_name in (
+            "find_manually_created_transcript",
+            "find_generated_transcript",
+        ):
+            finder = getattr(transcript_list, method_name, None)
+            if finder is None:
+                continue
+            try:
+                transcript = finder(list(YOUTUBE_ENGLISH_LANGUAGES))
+                snippets = list(transcript.fetch())
+                if snippets:
+                    return snippets
+                lookup_errors.append(RuntimeError("Transcript was empty."))
+            except Exception as exc:
+                lookup_errors.append(exc)
+
+        transcript = None
+        try:
+            transcript = transcript_list.find_transcript(
+                list(YOUTUBE_ENGLISH_LANGUAGES)
+            )
+        except Exception as exc:
+            lookup_errors.append(exc)
+            try:
+                transcript = next(iter(transcript_list))
+            except Exception as iteration_error:
+                lookup_errors.append(iteration_error)
+
+        if transcript is not None:
+            language_code = getattr(transcript, "language_code", "")
+            if language_code not in YOUTUBE_ENGLISH_LANGUAGES:
+                if getattr(transcript, "is_translatable", False):
+                    transcript = transcript.translate("en")
+                else:
+                    lookup_errors.append(
+                        RuntimeError(
+                            f"Transcript language {language_code!r} cannot be translated."
+                        )
+                    )
+                    transcript = None
+            if transcript is not None:
+                try:
+                    snippets = list(transcript.fetch())
+                    if snippets:
+                        return snippets
+                    lookup_errors.append(RuntimeError("Transcript was empty."))
+                except Exception as exc:
+                    lookup_errors.append(exc)
+
+        if lookup_errors:
+            listing_error = lookup_errors[-1]
+
+    if hasattr(api, "fetch"):
+        try:
+            return list(api.fetch(video_id, languages=YOUTUBE_ENGLISH_LANGUAGES))
+        except Exception as exc:
+            listing_error = exc
+
+    legacy_get_transcript = getattr(YouTubeTranscriptApi, "get_transcript", None)
+    if legacy_get_transcript is not None:
+        try:
+            return list(
+                legacy_get_transcript(
+                    video_id, languages=list(YOUTUBE_ENGLISH_LANGUAGES)
+                )
+            )
+        except Exception as exc:
+            listing_error = exc
+
+    if listing_error:
+        raise RuntimeError(
+            f"Could not fetch YouTube captions: {listing_error}"
+        ) from listing_error
+    raise RuntimeError("The installed YouTube transcript API has no supported fetch method.")
 
 
 def _format_mm_ss(seconds: float) -> str:
@@ -174,46 +380,53 @@ def _format_mm_ss(seconds: float) -> str:
     return f"{mins:02d}:{secs:02d}"
 
 
-def extract_youtube(source_url: str) -> list[dict[str, str]]:
-    """Extract timestamped caption segments via youtube-transcript-api (`MM:SS`)."""
-    video_id = _parse_youtube_video_id(source_url)
-    ytt_api = YouTubeTranscriptApi()
-    fetched = ytt_api.fetch(video_id)
+def extract_youtube_text(source_url: str) -> tuple[str, str]:
+    """Return a clean title and transcript or metadata fallback for a YouTube URL."""
+    video_id = _extract_youtube_video_id(source_url)
+    if not video_id:
+        raise ValueError(f"Could not parse YouTube video ID from URL: {source_url}")
 
-    records: list[dict[str, str]] = []
-    bucket_texts: list[str] = []
-    bucket_start: Optional[float] = None
-    bucket_chars = 0
+    title, description = _fetch_youtube_metadata(source_url, video_id)
+    transcript_lines: list[str] = []
+    try:
+        for snippet in _fetch_youtube_snippets(video_id):
+            if isinstance(snippet, dict):
+                raw_text = snippet.get("text", "")
+                start = snippet.get("start", 0)
+            else:
+                raw_text = getattr(snippet, "text", "")
+                start = getattr(snippet, "start", 0)
+            text = re.sub(
+                r"\s+", " ", _replace_control_characters(str(raw_text))
+            ).strip()
+            if text:
+                transcript_lines.append(f"[{_format_mm_ss(float(start))}] {text}")
+    except Exception as exc:
+        logger.warning("YouTube captions unavailable for %s: %s", video_id, exc)
 
-    # Group short caption lines into ~450-char timestamped windows for clean context
-    for snippet in fetched:
-        text = snippet.text.replace("\n", " ").strip()
-        if not text:
-            continue
-        if bucket_start is None:
-            bucket_start = snippet.start
-        bucket_texts.append(text)
-        bucket_chars += len(text) + 1
-
-        if bucket_chars >= 450:
-            records.append(
-                {
-                    "text": " ".join(bucket_texts),
-                    "location_label": _format_mm_ss(bucket_start),
-                }
-            )
-            bucket_texts = []
-            bucket_start = None
-            bucket_chars = 0
-
-    if bucket_texts and bucket_start is not None:
-        records.append(
-            {
-                "text": " ".join(bucket_texts),
-                "location_label": _format_mm_ss(bucket_start),
-            }
+    if transcript_lines:
+        text = (
+            f"Video Title: {title}\n"
+            f"Source URL: {source_url}\n\n"
+            "Transcript:\n"
+            + "\n".join(transcript_lines)
         )
-    return records
+    else:
+        fallback_description = description or (
+            "Captions and a video description were unavailable."
+        )
+        text = (
+            f"Video Title: {title}\n"
+            f"Source URL: {source_url}\n\n"
+            f"Description:\n{fallback_description}"
+        )
+    return title, text
+
+
+def extract_youtube(source_url: str) -> list[dict[str, str]]:
+    title, text = extract_youtube_text(source_url)
+    location = "Transcript" if "Transcript:\n" in text else "Video description"
+    return [{"text": text, "location_label": f"{location}: {title}"}]
 
 
 def extract_text_file(file_path: str | Path) -> list[dict[str, str]]:
@@ -237,10 +450,10 @@ def extract_records(
         if not file_path:
             raise ValueError("file_path is required for PDF source.")
         return extract_pdf(file_path)
-    if stype == "pptx":
+    if stype == "docx":
         if not file_path:
-            raise ValueError("file_path is required for PPTX source.")
-        return extract_pptx(file_path)
+            raise ValueError("file_path is required for DOCX source.")
+        return extract_docx(file_path)
     if stype == "csv":
         if not file_path:
             raise ValueError("file_path is required for CSV source.")
@@ -267,7 +480,7 @@ def extract_records(
 
 def chunk_records(records: list[dict[str, str]]) -> list[dict[str, Any]]:
     """
-    Split normalized records into overlapping chunks (~600 chars, ~100 overlap)
+    Split normalized records into overlapping chunks (~1,400 chars, ~150 overlap)
     while preserving each record's `location_label`.
     """
     splitter = RecursiveCharacterTextSplitter(
@@ -278,9 +491,10 @@ def chunk_records(records: list[dict[str, str]]) -> list[dict[str, Any]]:
     chunks: list[dict[str, Any]] = []
     chunk_index = 0
     for rec in records:
-        pieces = splitter.split_text(rec["text"])
+        normalized_text = _replace_control_characters(rec["text"])
+        pieces = splitter.split_text(normalized_text)
         for piece in pieces:
-            cleaned = piece.strip()
+            cleaned = _sanitize_for_embedding(piece)
             if not cleaned:
                 continue
             chunks.append(
@@ -294,45 +508,163 @@ def chunk_records(records: list[dict[str, str]]) -> list[dict[str, Any]]:
     return chunks
 
 
+def chunk_document_text(
+    text: str,
+    max_chars: int = DOCX_CHUNK_SIZE,
+    overlap: int = DOCX_CHUNK_OVERLAP,
+) -> list[str]:
+    """Merge paragraphs into semantic chunks with bounded size and overlap."""
+    if max_chars <= 0 or overlap < 0 or overlap >= max_chars:
+        raise ValueError(
+            "max_chars must be positive and overlap must be smaller than max_chars."
+        )
+
+    paragraphs = [part.strip() for part in text.split("\n\n") if part.strip()]
+    if len(paragraphs) <= 1:
+        paragraphs = [line.strip() for line in text.splitlines() if line.strip()]
+
+    chunks: list[str] = []
+    current = ""
+    step = max_chars - overlap
+
+    for paragraph in paragraphs:
+        if len(paragraph) > max_chars:
+            if current:
+                chunks.append(current)
+            windows = [
+                paragraph[start : start + max_chars].strip()
+                for start in range(0, len(paragraph), step)
+            ]
+            chunks.extend(window for window in windows[:-1] if window)
+            current = windows[-1] if windows else ""
+            continue
+
+        if not current:
+            current = paragraph
+        elif len(current) + len(paragraph) + 2 <= max_chars:
+            current = f"{current}\n\n{paragraph}"
+        else:
+            chunks.append(current)
+            tail = current[-overlap:] if overlap else ""
+            if tail and len(tail) + len(paragraph) + 2 <= max_chars:
+                current = f"{tail}\n\n{paragraph}"
+            else:
+                current = paragraph
+
+    if current:
+        chunks.append(current)
+    return chunks
+
+
+def _chunk_docx_records(records: list[dict[str, str]]) -> list[dict[str, Any]]:
+    """Chunk DOCX paragraphs together and retain paragraph-range provenance."""
+    paragraphs = [
+        record["text"].strip()
+        for record in records
+        if record["text"].strip()
+    ]
+    if not paragraphs:
+        return []
+
+    full_text = "\n\n".join(paragraphs)
+    text_chunks = chunk_document_text(full_text)
+
+    paragraph_ranges: list[tuple[int, int, int]] = []
+    offset = 0
+    for paragraph_number, paragraph in enumerate(paragraphs, start=1):
+        paragraph_ranges.append((offset, offset + len(paragraph), paragraph_number))
+        offset += len(paragraph) + 2
+
+    chunks: list[dict[str, Any]] = []
+    search_from = 0
+    for chunk_index, content in enumerate(text_chunks):
+        start = full_text.find(content, search_from)
+        if start < 0:
+            start = full_text.find(content)
+        end = start + len(content) if start >= 0 else -1
+        paragraph_numbers = [
+            number
+            for paragraph_start, paragraph_end, number in paragraph_ranges
+            if start >= 0 and paragraph_start < end and paragraph_end > start
+        ]
+        if paragraph_numbers:
+            first, last = paragraph_numbers[0], paragraph_numbers[-1]
+            location_label = (
+                f"Paragraph {first}"
+                if first == last
+                else f"Paragraphs {first}-{last}"
+            )
+        else:
+            location_label = "Document"
+
+        chunks.append(
+            {
+                "chunk_index": chunk_index,
+                "content": _sanitize_for_embedding(content, max_chars=DOCX_CHUNK_SIZE),
+                "location_label": location_label,
+            }
+        )
+        if start >= 0:
+            search_from = max(start + 1, end - DOCX_CHUNK_OVERLAP)
+
+    return [chunk for chunk in chunks if chunk["content"]]
+
+
 # ---------------------------------------------------------------------------
 # 3. Local Ollama Embedding & LLM Helpers
 # ---------------------------------------------------------------------------
 
 EMBED_BATCH_SIZE = 8
 OLLAMA_TIMEOUT = httpx.Timeout(180.0, connect=10.0)
+EMBED_TIMEOUT = httpx.Timeout(60.0, connect=10.0)
+EMBED_RETRIES = 3
 
 
 def embed_texts_batch(texts: list[str]) -> list[list[float]]:
     """Call Ollama `/api/embed` using `nomic-embed-text` for a batch of texts."""
     if not texts:
         return []
-    try:
-        with httpx.Client(timeout=OLLAMA_TIMEOUT) as client:
-            resp = client.post(
-                f"{OLLAMA_BASE_URL}/api/embed",
-                json={
-                    "model": EMBED_MODEL,
-                    "input": texts,
-                    "keep_alive": "10m",
-                },
-            )
-            resp.raise_for_status()
-            data = resp.json()
-    except httpx.TimeoutException as exc:
-        raise RuntimeError(
-            f"[embed] Ollama timed out after {OLLAMA_TIMEOUT.read}s while embedding {len(texts)} chunks with '{EMBED_MODEL}'."
-        ) from exc
-    except httpx.HTTPStatusError as exc:
-        raise RuntimeError(
-            f"[embed] Ollama HTTP {exc.response.status_code}: {exc.response.text[:300]}"
-        ) from exc
+    safe_texts = [_sanitize_for_embedding(text) for text in texts]
+    if any(not text for text in safe_texts):
+        raise ValueError("Cannot embed an empty text chunk.")
 
-    embeddings = data.get("embeddings")
-    if not embeddings or len(embeddings) != len(texts):
-        raise RuntimeError(
-            f"[embed] Ollama count mismatch: expected {len(texts)}, got {len(embeddings or [])}"
-        )
-    return embeddings
+    last_error: Optional[Exception] = None
+    with httpx.Client(timeout=EMBED_TIMEOUT) as client:
+        for attempt in range(1, EMBED_RETRIES + 1):
+            try:
+                resp = client.post(
+                    f"{OLLAMA_BASE_URL}/api/embed",
+                    json={
+                        "model": EMBED_MODEL,
+                        "input": safe_texts,
+                        "keep_alive": "10m",
+                    },
+                )
+                resp.raise_for_status()
+            except httpx.HTTPStatusError as exc:
+                status_code = exc.response.status_code
+                if status_code not in (408, 425, 429) and status_code < 500:
+                    raise RuntimeError(
+                        f"[embed] Ollama HTTP {exc.response.status_code}: {exc.response.text[:300]}"
+                    ) from exc
+                last_error = exc
+            except (httpx.TimeoutException, httpx.RequestError) as exc:
+                last_error = exc
+            else:
+                embeddings = resp.json().get("embeddings")
+                if not embeddings or len(embeddings) != len(safe_texts):
+                    raise RuntimeError(
+                        "[embed] Ollama count mismatch: "
+                        f"expected {len(safe_texts)}, got {len(embeddings or [])}"
+                    )
+                return embeddings
+
+            if attempt < EMBED_RETRIES:
+                time.sleep(0.8 * attempt)
+
+    raise RuntimeError(
+        f"[embed] Ollama failed after {EMBED_RETRIES} attempts: {last_error}"
+    ) from last_error
 
 
 def _ollama_chat_json(system_prompt: str, user_prompt: str) -> Any:
@@ -670,8 +1002,11 @@ def process_source_ingestion(
         if not records:
             raise ValueError("No extractable text content found in source.")
 
-        # Step 3a: Overlapping chunking (~600 chars, ~100 overlap)
-        chunks = chunk_records(records)
+        # Step 3a: Merge DOCX paragraphs into larger semantic chunks.
+        if source["source_type"].lower().strip() == "docx":
+            chunks = _chunk_docx_records(records)
+        else:
+            chunks = chunk_records(records)
         if not chunks:
             raise ValueError("Source produced zero non-empty chunks after splitting.")
         with db_session(db_path) as conn:

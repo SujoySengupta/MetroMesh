@@ -1,25 +1,69 @@
 using System;
+using System.Collections.Generic;
+using System.ComponentModel;
+using System.Linq;
 using MetroMesh.Models;
 using MetroMesh.ViewModels;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Input;
+using Microsoft.UI.Xaml.Media;
 using Windows.ApplicationModel.DataTransfer;
+using Windows.Storage;
 using Windows.System;
 
 namespace MetroMesh;
 
-public sealed partial class MainWindow : Window
+public sealed partial class MainWindow : Window, INotifyPropertyChanged
 {
     private int _wheelDeltaAccumulator;
     private long _lastWheelEventMs;
     private long _lastStationSwitchMs;
+    private bool _armedClearData;
 
     public MainViewModel ViewModel { get; } = new();
+    public event PropertyChangedEventHandler? PropertyChanged;
+
+    private double _maxPromptBoxHeight = 240;
+    public double MaxPromptBoxHeight
+    {
+        get => _maxPromptBoxHeight;
+        private set
+        {
+            if (Math.Abs(_maxPromptBoxHeight - value) > 1)
+            {
+                _maxPromptBoxHeight = value;
+                PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(MaxPromptBoxHeight)));
+            }
+        }
+    }
+
+    private double _promptBoxHeight = 40;
+    public double PromptBoxHeight
+    {
+        get => _promptBoxHeight;
+        private set
+        {
+            if (double.IsNaN(_promptBoxHeight) != double.IsNaN(value) ||
+                Math.Abs(_promptBoxHeight - value) > 0.5)
+            {
+                _promptBoxHeight = value;
+                PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(PromptBoxHeight)));
+            }
+        }
+    }
 
     public MainWindow()
     {
         this.InitializeComponent();
+        this.AppWindow.SetIcon(
+            Path.Combine(AppContext.BaseDirectory, "Assets", "AppIcon.ico"));
+
+        MaxPromptBoxHeight = Math.Max(
+            110,
+            ((Content as FrameworkElement)?.ActualHeight ?? 720) / 3.0);
+        this.SizeChanged += (_, args) =>
+            MaxPromptBoxHeight = Math.Max(110, args.Size.Height / 3.0);
 
         if (this.Content is UIElement rootElement)
         {
@@ -30,6 +74,54 @@ public sealed partial class MainWindow : Window
         }
 
         SetMinimumWindowSize(960, 580);
+
+        ViewModel.ConfirmModelDownloadAsync = async model =>
+        {
+            double totalMb = model.SizeGb * 1024.0;
+            int minSec = Math.Max(15, (int)Math.Round(totalMb / 25.0));
+            int maxSec = Math.Max(30, (int)Math.Round(totalMb / 10.0));
+
+            string etaText = maxSec >= 120
+                ? $"~{Math.Max(1, minSec / 60)}–{Math.Max(2, (int)Math.Ceiling(maxSec / 60.0))} minutes"
+                : $"~{minSec}–{maxSec} seconds";
+
+            var panel = new StackPanel { Spacing = 10 };
+            panel.Children.Add(new TextBlock
+            {
+                Text = $"\"{model.Name}\" is not installed locally yet.",
+                FontSize = 15,
+                FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
+                TextWrapping = TextWrapping.Wrap
+            });
+            panel.Children.Add(new TextBlock
+            {
+                Text = $"• Download Size: {model.SizeLabel}\n" +
+                       $"• Estimated Time: {etaText} (at 10–25 MB/s)\n" +
+                       "• Embeddings: Locked to nomic-embed-text",
+                FontSize = 13,
+                LineHeight = 22,
+                TextWrapping = TextWrapping.Wrap
+            });
+            panel.Children.Add(new TextBlock
+            {
+                Text = "Do you want to download and activate this model now?",
+                FontSize = 13,
+                Foreground = (Brush)Application.Current.Resources["TextFillColorSecondaryBrush"],
+                TextWrapping = TextWrapping.Wrap
+            });
+
+            var dialog = new ContentDialog
+            {
+                Title = "Download Local AI Model?",
+                Content = panel,
+                PrimaryButtonText = "Download",
+                CloseButtonText = "Cancel",
+                DefaultButton = ContentDialogButton.Primary,
+                XamlRoot = this.Content.XamlRoot
+            };
+
+            return await dialog.ShowAsync() == ContentDialogResult.Primary;
+        };
 
         ViewModel.PropertyChanged += (_, e) =>
         {
@@ -139,7 +231,44 @@ public sealed partial class MainWindow : Window
         if (e.DataView.Contains(StandardDataFormats.StorageItems))
         {
             var items = await e.DataView.GetStorageItemsAsync();
-            await ViewModel.HandleDroppedFilesAsync(items);
+            var allowedExtensions = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+            {
+                ".pdf", ".docx", ".csv", ".txt", ".md"
+            };
+            var allowedItems = new List<IStorageItem>();
+            var unsupportedNames = new List<string>();
+
+            foreach (var item in items)
+            {
+                if (item is StorageFile file && allowedExtensions.Contains(file.FileType))
+                {
+                    allowedItems.Add(file);
+                }
+                else
+                {
+                    unsupportedNames.Add(item.Name);
+                }
+            }
+
+            if (unsupportedNames.Count > 0)
+            {
+                var dialog = new ContentDialog
+                {
+                    Title = "Unsupported files",
+                    Content =
+                        "These files were not uploaded. Supported types: " +
+                        ".pdf, .docx, .csv, .txt, .md.\n\n" +
+                        string.Join("\n", unsupportedNames),
+                    CloseButtonText = "OK",
+                    XamlRoot = this.Content.XamlRoot
+                };
+                await dialog.ShowAsync();
+            }
+
+            if (allowedItems.Count > 0)
+            {
+                await ViewModel.HandleDroppedFilesAsync(allowedItems);
+            }
         }
     }
 
@@ -167,12 +296,32 @@ public sealed partial class MainWindow : Window
         }
     }
 
-    private void PromptBox_KeyDown(object sender, KeyRoutedEventArgs e)
+    private void PromptBox_PreviewKeyDown(object sender, KeyRoutedEventArgs e)
     {
-        if (e.Key == VirtualKey.Enter && !ViewModel.IsStreaming)
+        if (e.Key == VirtualKey.Enter)
         {
-            ViewModel.SendOrStopCommand.Execute(null);
+            var shiftState = Microsoft.UI.Input.InputKeyboardSource.GetKeyStateForCurrentThread(VirtualKey.Shift);
+            bool isShiftDown =
+                (shiftState & Windows.UI.Core.CoreVirtualKeyStates.Down) == Windows.UI.Core.CoreVirtualKeyStates.Down;
+
+            if (!isShiftDown)
+            {
+                e.Handled = true;
+                if (ViewModel.SendOrStopCommand.CanExecute(null))
+                {
+                    ViewModel.SendOrStopCommand.Execute(null);
+                    PromptBoxHeight = 40;
+                    PromptTextBox.InvalidateMeasure();
+                }
+            }
         }
+    }
+
+    private void PromptTextBox_TextChanged(object sender, TextChangedEventArgs e)
+    {
+        var text = PromptTextBox.Text ?? string.Empty;
+        bool isMultiLine = text.Contains('\n') || text.Contains('\r') || text.Length > 75;
+        PromptBoxHeight = isMultiLine ? double.NaN : 40;
     }
 
     private void JumpToTurn_Click(object sender, RoutedEventArgs e)
@@ -181,6 +330,50 @@ public sealed partial class MainWindow : Window
         {
             ViewModel.SelectTurnByIndex(turn.Index - 1);
         }
+    }
+
+    private async void QuestionText_Tapped(object sender, TappedRoutedEventArgs e)
+    {
+        if (sender is not FrameworkElement { Tag: string fullQuestion } ||
+            string.IsNullOrWhiteSpace(fullQuestion))
+        {
+            return;
+        }
+
+        var bodyScroller = new ScrollViewer
+        {
+            MaxHeight = 360,
+            VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
+            Content = new TextBlock
+            {
+                Text = fullQuestion,
+                FontSize = 15,
+                TextWrapping = TextWrapping.Wrap,
+                IsTextSelectionEnabled = true,
+                LineHeight = 24
+            }
+        };
+
+        var dialog = new ContentDialog
+        {
+            Title = "Full Question",
+            Content = bodyScroller,
+            PrimaryButtonText = "Copy",
+            CloseButtonText = "Close",
+            DefaultButton = ContentDialogButton.Close,
+            XamlRoot = this.Content.XamlRoot
+        };
+
+        dialog.PrimaryButtonClick += (_, args) =>
+        {
+            args.Cancel = true;
+            var package = new DataPackage();
+            package.SetText(fullQuestion);
+            Clipboard.SetContent(package);
+            dialog.PrimaryButtonText = "Copied ✓";
+        };
+
+        await dialog.ShowAsync();
     }
 
     private void QuestionHeader_PointerWheelChanged(object sender, PointerRoutedEventArgs e)
@@ -225,7 +418,7 @@ public sealed partial class MainWindow : Window
             ViewMode = Windows.Storage.Pickers.PickerViewMode.List
         };
         picker.FileTypeFilter.Add(".pdf");
-        picker.FileTypeFilter.Add(".pptx");
+        picker.FileTypeFilter.Add(".docx");
         picker.FileTypeFilter.Add(".csv");
         picker.FileTypeFilter.Add(".txt");
         picker.FileTypeFilter.Add(".md");
@@ -237,6 +430,113 @@ public sealed partial class MainWindow : Window
         if (files is { Count: > 0 })
         {
             await ViewModel.HandleDroppedFilesAsync(files);
+        }
+    }
+
+    private async void OpenSettings_Click(object sender, RoutedEventArgs e)
+    {
+        if (SettingsOverlay.Visibility == Visibility.Visible) return;
+
+        _armedClearData = false;
+        ClearAllDataButton.Content = new TextBlock
+        {
+            Text = "Clear All Data (Chats, Files & Vectors)",
+            FontSize = 12,
+            FontWeight = Microsoft.UI.Text.FontWeights.SemiBold
+        };
+        ViewModel.SettingsStatusMessage = "Loading settings...";
+        SettingsOverlay.Visibility = Visibility.Visible;
+
+        try
+        {
+            await ViewModel.RefreshSettingsAsync();
+        }
+        catch (Exception ex)
+        {
+            ViewModel.SettingsStatusMessage = $"Settings error: {ex.Message}";
+        }
+    }
+
+    private void CloseSettings_Click(object sender, RoutedEventArgs e)
+    {
+        SettingsOverlay.Visibility = Visibility.Collapsed;
+        _armedClearData = false;
+    }
+
+    private void SettingsBackdrop_Tapped(object sender, TappedRoutedEventArgs e)
+    {
+        SettingsOverlay.Visibility = Visibility.Collapsed;
+        _armedClearData = false;
+    }
+
+    private void SettingsCard_Tapped(object sender, TappedRoutedEventArgs e)
+        => e.Handled = true;
+
+    private async void ClearAllData_Click(object sender, RoutedEventArgs e)
+    {
+        if (!_armedClearData)
+        {
+            _armedClearData = true;
+            ClearAllDataButton.Content = new TextBlock
+            {
+                Text = "Click Again to Confirm Permanent Wipe",
+                FontSize = 12,
+                FontWeight = Microsoft.UI.Text.FontWeights.SemiBold
+            };
+            return;
+        }
+
+        ClearAllDataButton.IsEnabled = false;
+        try
+        {
+            await ViewModel.ClearAllDataCommand.ExecuteAsync(null);
+            ClearAllDataButton.Content = new TextBlock
+            {
+                Text = ViewModel.SettingsOperationSucceeded
+                    ? "All Data Cleared"
+                    : "Clear Failed - Try Again",
+                FontSize = 12,
+                FontWeight = Microsoft.UI.Text.FontWeights.SemiBold
+            };
+            _armedClearData = false;
+        }
+        catch (Exception ex)
+        {
+            ViewModel.SettingsStatusMessage = $"Failed to clear data: {ex.Message}";
+            ClearAllDataButton.Content = new TextBlock
+            {
+                Text = "Clear Failed - Try Again",
+                FontSize = 12,
+                FontWeight = Microsoft.UI.Text.FontWeights.SemiBold
+            };
+            _armedClearData = false;
+        }
+        finally
+        {
+            ClearAllDataButton.IsEnabled = true;
+        }
+    }
+
+    private async void UninstallModel_Click(object sender, RoutedEventArgs e)
+    {
+        if (sender is not Button button || button.Tag is not string modelName)
+            return;
+
+        button.IsEnabled = false;
+        button.Content = "Removing...";
+        try
+        {
+            await ViewModel.UninstallModelCommand.ExecuteAsync(modelName);
+            button.Content = ViewModel.SettingsOperationSucceeded
+                ? "Uninstalled"
+                : "Retry";
+            button.IsEnabled = !ViewModel.SettingsOperationSucceeded;
+        }
+        catch (Exception ex)
+        {
+            ViewModel.SettingsStatusMessage = $"Uninstall failed: {ex.Message}";
+            button.Content = "Retry";
+            button.IsEnabled = true;
         }
     }
 
