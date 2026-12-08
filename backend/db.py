@@ -424,6 +424,145 @@ def get_first_chunks_for_notebook(
     return [dict(row) for row in rows]
 
 
+def get_boundary_chunks_for_notebook(
+    conn: sqlite3.Connection,
+    notebook_id: str,
+) -> list[dict[str, Any]]:
+    """Return each active, ready source's first and last embedded chunks."""
+    rows = conn.execute(
+        """
+        SELECT
+            c.id AS chunk_id,
+            c.source_id,
+            s.title AS source_title,
+            s.source_type,
+            s.doc_date,
+            c.chunk_index,
+            c.location_label,
+            c.content,
+            NULL AS distance
+        FROM chunks c
+        JOIN sources s ON s.id = c.source_id
+        JOIN chunk_vectors cv ON cv.chunk_id = c.id
+        WHERE c.notebook_id = ?
+          AND s.is_active = 1
+          AND s.status = 'READY'
+          AND (
+              c.chunk_index = 0
+              OR c.chunk_index = (
+                  SELECT MAX(c2.chunk_index)
+                  FROM chunks c2
+                  WHERE c2.source_id = c.source_id
+              )
+          )
+        ORDER BY s.created_at DESC, c.chunk_index ASC
+        """,
+        (notebook_id,),
+    ).fetchall()
+    return [dict(row) for row in rows]
+
+
+def search_keyword_chunks(
+    conn: sqlite3.Connection,
+    notebook_id: str,
+    words: Iterable[str],
+    limit: int = 6,
+) -> list[dict[str, Any]]:
+    """Find exact keyword matches in active, ready sources in a notebook."""
+    normalized_words = list(dict.fromkeys(
+        word.strip().lower()
+        for word in words
+        if word and word.strip()
+    ))
+    if not normalized_words or limit < 1:
+        return []
+
+    match_conditions = " OR ".join(
+        "lower(c.content) LIKE lower(?) ESCAPE '\\'"
+        for _ in normalized_words
+    )
+    search_patterns: list[str] = []
+    for word in normalized_words:
+        escaped_word = (
+            word.replace("\\", "\\\\")
+            .replace("%", "\\%")
+            .replace("_", "\\_")
+        )
+        search_patterns.append(f"%{escaped_word}%")
+    rows = conn.execute(
+        f"""
+        SELECT
+            c.id AS chunk_id,
+            c.source_id,
+            s.title AS source_title,
+            s.source_type,
+            s.doc_date,
+            c.chunk_index,
+            c.location_label,
+            c.content,
+            NULL AS distance
+        FROM chunks c
+        JOIN sources s ON s.id = c.source_id
+        JOIN chunk_vectors cv ON cv.chunk_id = c.id
+        WHERE c.notebook_id = ?
+          AND s.is_active = 1
+          AND s.status = 'READY'
+          AND ({match_conditions})
+        ORDER BY s.created_at DESC, c.chunk_index ASC
+        LIMIT ?
+        """,
+        (notebook_id, *search_patterns, limit),
+    ).fetchall()
+    return [dict(row) for row in rows]
+
+
+def search_contact_chunks(
+    conn: sqlite3.Connection,
+    notebook_id: str,
+    limit: int = 6,
+) -> list[dict[str, Any]]:
+    """Find active chunks containing contact markers, email addresses, or phone digits."""
+    if limit < 1:
+        return []
+
+    rows = conn.execute(
+        """
+        SELECT
+            c.id AS chunk_id,
+            c.source_id,
+            s.title AS source_title,
+            s.source_type,
+            s.doc_date,
+            c.chunk_index,
+            c.location_label,
+            c.content,
+            NULL AS distance
+        FROM chunks c
+        JOIN sources s ON s.id = c.source_id
+        JOIN chunk_vectors cv ON cv.chunk_id = c.id
+        WHERE c.notebook_id = ?
+          AND s.is_active = 1
+          AND s.status = 'READY'
+          AND (
+              instr(lower(c.content), '@') > 0
+              OR instr(lower(c.content), 'phone') > 0
+              OR instr(lower(c.content), 'email') > 0
+              OR instr(lower(c.content), 'e-mail') > 0
+              OR instr(lower(c.content), 'mobile') > 0
+              OR instr(lower(c.content), 'contact') > 0
+              OR instr(lower(c.content), 'address') > 0
+              OR instr(lower(c.content), 'linkedin') > 0
+              OR instr(lower(c.content), 'github') > 0
+              OR c.content GLOB '*[0-9][0-9][0-9][0-9][0-9][0-9][0-9]*'
+          )
+        ORDER BY s.created_at DESC, c.chunk_index ASC
+        LIMIT ?
+        """,
+        (notebook_id, limit),
+    ).fetchall()
+    return [dict(row) for row in rows]
+
+
 def delete_source_cascade(
     conn: sqlite3.Connection, source_id: str
 ) -> Optional[str]:

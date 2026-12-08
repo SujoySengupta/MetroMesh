@@ -30,7 +30,7 @@ import zipfile
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Optional
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, unquote, urlparse
 import xml.etree.ElementTree as ET
 
 import fitz  # pymupdf
@@ -98,7 +98,7 @@ def extract_pdf(file_path: str | Path) -> list[dict[str, str]]:
 
 
 def extract_docx_text(file_path: str | Path) -> str:
-    """Extract paragraphs, tables, headers, and footers from a DOCX."""
+    """Extract Word text, DrawingML text, and contact links from a DOCX."""
     path = Path(file_path)
     if path.suffix.lower() == ".doc":
         raise ValueError(
@@ -108,6 +108,15 @@ def extract_docx_text(file_path: str | Path) -> str:
 
     word_namespace = (
         "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
+    )
+    drawingml_namespace = (
+        "{http://schemas.openxmlformats.org/drawingml/2006/main}"
+    )
+    office_relationship_namespace = (
+        "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}"
+    )
+    package_relationship_namespace = (
+        "{http://schemas.openxmlformats.org/package/2006/relationships}"
     )
     text_blocks: list[str] = []
     try:
@@ -120,25 +129,87 @@ def extract_docx_text(file_path: str | Path) -> str:
             xml_targets = [
                 name
                 for name in names
-                if name == "word/document.xml"
-                or (
-                    name.startswith(("word/header", "word/footer"))
-                    and name.endswith(".xml")
-                )
+                if name.startswith("word/") and name.endswith(".xml")
             ]
             xml_targets.sort(
                 key=lambda name: (name != "word/document.xml", name)
             )
+            relationship_targets: dict[str, dict[str, str]] = {}
+            contact_links: list[str] = []
+            seen_contact_links: set[str] = set()
+
+            for relationship_name in names:
+                if not (
+                    relationship_name.startswith("word/")
+                    and relationship_name.endswith(".rels")
+                ):
+                    continue
+                relationships_root = ET.fromstring(
+                    archive.read(relationship_name)
+                )
+                part_name = relationship_name.replace(
+                    "/_rels/", "/", 1
+                )[:-5]
+                part_targets: dict[str, str] = {}
+                for relationship in relationships_root.iter(
+                    f"{package_relationship_namespace}Relationship"
+                ):
+                    relationship_id = relationship.get("Id")
+                    raw_target = relationship.get("Target")
+                    if not raw_target:
+                        continue
+
+                    target = unquote(raw_target).strip()
+                    target_scheme = target.partition(":")[0].casefold()
+                    if target_scheme in {"mailto", "tel"}:
+                        label = "Email" if target_scheme == "mailto" else "Phone"
+                        contact = f"{label}: {target.partition(':')[2].strip()}"
+                        contact_key = contact.casefold()
+                        if contact.partition(":")[1].strip() and (
+                            contact_key not in seen_contact_links
+                        ):
+                            seen_contact_links.add(contact_key)
+                            contact_links.append(contact)
+                    elif (
+                        relationship_id
+                        and relationship.get("TargetMode", "").casefold()
+                        == "external"
+                    ):
+                        part_targets[relationship_id] = target
+
+                relationship_targets[part_name] = part_targets
+
+            if contact_links:
+                text_blocks.append(
+                    "Document Contact Hyperlinks:\n" + "\n".join(contact_links)
+                )
 
             for xml_name in xml_targets:
                 root = ET.fromstring(archive.read(xml_name))
-                for paragraph in root.iter(f"{word_namespace}p"):
+                external_links = relationship_targets.get(xml_name, {})
+                for paragraph in root.iter():
+                    if paragraph.tag == f"{word_namespace}p":
+                        text_tag = f"{word_namespace}t"
+                    elif paragraph.tag == f"{drawingml_namespace}p":
+                        text_tag = f"{drawingml_namespace}t"
+                    else:
+                        continue
                     runs = [
                         text_node.text
-                        for text_node in paragraph.iter(f"{word_namespace}t")
+                        for text_node in paragraph.iter(text_tag)
                         if text_node.text
                     ]
                     line = "".join(runs).replace("\xa0", " ").strip()
+                    link_targets: list[str] = []
+                    for hyperlink in paragraph.iter(f"{word_namespace}hyperlink"):
+                        relationship_id = hyperlink.get(
+                            f"{office_relationship_namespace}id"
+                        )
+                        target = external_links.get(relationship_id or "")
+                        if target and target not in line:
+                            link_targets.append(target)
+                    if link_targets:
+                        line = f"{line} {' '.join(link_targets)}".strip()
                     if line:
                         text_blocks.append(line)
     except zipfile.BadZipFile as exc:

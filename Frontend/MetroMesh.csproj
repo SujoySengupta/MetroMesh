@@ -32,6 +32,16 @@
   </ItemGroup>
 
   <ItemGroup>
+    <Content Include="..\backend\*.py"
+             Exclude="..\backend\test_*.py"
+             TargetPath="backend\%(Filename)%(Extension)"
+             CopyToPublishDirectory="PreserveNewest" />
+    <Content Include="..\req.txt"
+             TargetPath="backend\requirements.txt"
+             CopyToPublishDirectory="PreserveNewest" />
+  </ItemGroup>
+
+  <ItemGroup>
     <Content Include="Assets\AppIcon.ico"
              CopyToOutputDirectory="PreserveNewest"
              CopyToPublishDirectory="PreserveNewest" />

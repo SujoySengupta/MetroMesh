@@ -267,11 +267,45 @@ public partial class App : Application
         {
             try
             {
+                IReadOnlyList<int> descendantProcessIds;
+                try
+                {
+                    descendantProcessIds = BackendProcessTree.GetDescendantProcessIds(process.Id);
+                }
+                catch (System.ComponentModel.Win32Exception ex)
+                {
+                    WriteBackendLog($"Could not enumerate backend child processes: {ex}");
+                    descendantProcessIds = Array.Empty<int>();
+                }
+
+                foreach (int processId in descendantProcessIds)
+                {
+                    try
+                    {
+                        using var child = Process.GetProcessById(processId);
+                        if (!child.HasExited)
+                        {
+                            WriteBackendLog($"Stopping backend child process {child.ProcessName} (PID {processId}).");
+                            child.Kill();
+                            child.WaitForExit();
+                        }
+                    }
+                    catch (ArgumentException)
+                    {
+                    }
+                    catch (Exception ex) when (ex is InvalidOperationException or System.ComponentModel.Win32Exception)
+                    {
+                        WriteBackendLog($"Could not stop backend child process {processId}: {ex}");
+                    }
+                }
+
                 if (!process.HasExited)
                 {
                     WriteBackendLog("Stopping backend process.");
-                    process.Kill();
                 }
+
+                if (!process.HasExited)
+                    process.Kill();
                 process.WaitForExit();
             }
             catch (Exception ex) when (ex is InvalidOperationException or System.ComponentModel.Win32Exception)
