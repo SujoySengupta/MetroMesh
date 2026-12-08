@@ -22,8 +22,10 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 import re
+import struct
 import time
 import uuid
 import zipfile
@@ -63,6 +65,105 @@ YOUTUBE_ENGLISH_LANGUAGES = ("en", "en-US", "en-IN", "en-GB")
 
 class IngestionCancelledError(Exception):
     """Raised when `cancel_requested = 1` is detected mid-ingestion."""
+
+
+def _normalized_source_stem(title: str) -> str:
+    stem = Path(title).stem
+    previous_stem = None
+    while stem != previous_stem:
+        previous_stem = stem
+        stem = re.sub(
+            r"[\s_-]*(?:v\d+|final|updates?|revised?|new|copy|\(\d+\))$",
+            "",
+            stem,
+            flags=re.IGNORECASE,
+        )
+    return stem.strip().casefold()
+
+
+def _cosine_similarity(first: list[float], second: tuple[float, ...]) -> float:
+    if len(first) != len(second):
+        raise ValueError("Cannot compare embeddings with different dimensions.")
+    first_norm = math.sqrt(math.fsum(value * value for value in first))
+    second_norm = math.sqrt(math.fsum(value * value for value in second))
+    if first_norm == 0.0 or second_norm == 0.0:
+        return 0.0
+    dot_product = math.fsum(a * b for a, b in zip(first, second))
+    return dot_product / (first_norm * second_norm)
+
+
+def _source_has_semantic_overlap(
+    conn,
+    source_id: str,
+    new_embeddings: list[list[float]],
+    threshold: float = 0.72,
+) -> bool:
+    rows = conn.execute(
+        """
+        SELECT vec.embedding
+        FROM chunk_vectors cv
+        JOIN vec_chunks vec ON vec.rowid = cv.vec_rowid
+        WHERE cv.source_id = ?
+        """,
+        (source_id,),
+    ).fetchall()
+    for row in rows:
+        old_embedding = struct.unpack("<768f", row["embedding"])
+        if any(
+            _cosine_similarity(new_embedding, old_embedding) >= threshold
+            for new_embedding in new_embeddings
+        ):
+            return True
+    return False
+
+
+def _supersede_matching_sources(
+    conn,
+    notebook_id: str,
+    new_source_id: str,
+    new_title: str,
+    new_embeddings: list[list[float]],
+) -> list[str]:
+    new_source = conn.execute(
+        "SELECT created_at FROM sources WHERE id = ? AND notebook_id = ?",
+        (new_source_id, notebook_id),
+    ).fetchone()
+    if new_source is None:
+        raise ValueError(f"Source '{new_source_id}' was not found in notebook '{notebook_id}'.")
+
+    older_sources = conn.execute(
+        """
+        SELECT id, title
+        FROM sources
+        WHERE notebook_id = ?
+          AND id != ?
+          AND status = 'READY'
+          AND is_active = 1
+          AND created_at < ?
+        ORDER BY created_at ASC, id ASC
+        """,
+        (notebook_id, new_source_id, new_source["created_at"]),
+    ).fetchall()
+
+    new_stem = _normalized_source_stem(new_title)
+    superseded_ids: list[str] = []
+    now = utc_now_iso()
+    for old_source in older_sources:
+        old_stem = _normalized_source_stem(old_source["title"])
+        if (
+            (new_stem and new_stem == old_stem)
+            or _source_has_semantic_overlap(
+                conn,
+                old_source["id"],
+                new_embeddings,
+            )
+        ):
+            conn.execute(
+                "UPDATE sources SET status = 'SUPERSEDED', updated_at = ? WHERE id = ?",
+                (now, old_source["id"]),
+            )
+            superseded_ids.append(old_source["id"])
+    return superseded_ids
 
 
 # ---------------------------------------------------------------------------
@@ -1168,6 +1269,14 @@ def process_source_ingestion(
                     source_id=source_id,
                     extracted_claims=extracted_claims,
                 )
+
+            _supersede_matching_sources(
+                conn=conn,
+                notebook_id=notebook_id,
+                new_source_id=source_id,
+                new_title=source["title"],
+                new_embeddings=all_embeddings,
+            )
 
             # Step 5: Flip status to READY
             conn.execute(

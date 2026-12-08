@@ -113,7 +113,7 @@ CREATE TABLE IF NOT EXISTS sources (
     file_path TEXT,                         -- ./storage/{{notebook_id}}/{{source_id}}_{{filename}}
     source_url TEXT,
     doc_date TEXT,                          -- Optional document/version timestamp
-    status TEXT NOT NULL DEFAULT 'QUEUED',  -- 'QUEUED' | 'PROCESSING' | 'READY' | 'FAILED' | 'CANCELLED'
+    status TEXT NOT NULL DEFAULT 'QUEUED',  -- 'QUEUED' | 'PROCESSING' | 'READY' | 'SUPERSEDED' | 'FAILED' | 'CANCELLED'
     error_message TEXT,
     is_active INTEGER NOT NULL DEFAULT 1,   -- 1 = included in RAG scope, 0 = excluded
     cancel_requested INTEGER NOT NULL DEFAULT 0,

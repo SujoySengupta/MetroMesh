@@ -320,5 +320,102 @@ class HybridRetrievalTests(unittest.TestCase):
         self.assertIn("Phone: +14155552671", extracted)
 
 
+class SourceSupersessionTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.temp_dir = tempfile.TemporaryDirectory()
+        self.db_path = Path(self.temp_dir.name) / "supersession.db"
+        db.init_db(self.db_path)
+        self.conn = db.get_connection(self.db_path)
+        self.notebook_id = db.create_notebook(self.conn, "Supersession test")["id"]
+
+    def tearDown(self) -> None:
+        self.conn.close()
+        self.temp_dir.cleanup()
+
+    def _create_source(self, title: str, created_at: str, status: str) -> str:
+        source_id = db.create_source(
+            self.conn,
+            self.notebook_id,
+            title,
+            "text",
+        )["id"]
+        self.conn.execute(
+            "UPDATE sources SET created_at = ?, status = ? WHERE id = ?",
+            (created_at, status, source_id),
+        )
+        return source_id
+
+    def _add_embedding(self, source_id: str, embedding: list[float]) -> None:
+        db.insert_chunk_with_embedding(
+            conn=self.conn,
+            notebook_id=self.notebook_id,
+            source_id=source_id,
+            chunk_index=0,
+            content="test content",
+            location_label="Section 1",
+            embedding=embedding,
+        )
+
+    def test_supersedes_matching_names_and_semantically_similar_sources(self) -> None:
+        orthogonal = [0.0, 1.0] + [0.0] * (db.EMBEDDING_DIM - 2)
+        updated_embedding = [1.0, 0.0] + [0.0] * (db.EMBEDDING_DIM - 2)
+        semantic_embedding = [0.73, (1.0 - 0.73**2) ** 0.5] + [0.0] * (
+            db.EMBEDDING_DIM - 2
+        )
+
+        matching_name_id = self._create_source(
+            "Spec_v1.pdf",
+            "2025-01-01T00:00:00+00:00",
+            "READY",
+        )
+        semantic_match_id = self._create_source(
+            "Related.pdf",
+            "2025-01-02T00:00:00+00:00",
+            "READY",
+        )
+        unrelated_id = self._create_source(
+            "Unrelated.pdf",
+            "2025-01-03T00:00:00+00:00",
+            "READY",
+        )
+        new_source_id = self._create_source(
+            "Spec_v2.pdf",
+            "2025-01-04T00:00:00+00:00",
+            "PROCESSING",
+        )
+        self._add_embedding(matching_name_id, orthogonal)
+        self._add_embedding(semantic_match_id, semantic_embedding)
+        self._add_embedding(unrelated_id, orthogonal)
+
+        superseded_ids = ingest._supersede_matching_sources(
+            self.conn,
+            self.notebook_id,
+            new_source_id,
+            "Spec_v2.pdf",
+            [updated_embedding],
+        )
+
+        self.assertCountEqual(
+            superseded_ids,
+            [matching_name_id, semantic_match_id],
+        )
+        statuses = {
+            row["id"]: row["status"]
+            for row in self.conn.execute(
+                "SELECT id, status FROM sources WHERE id IN (?, ?, ?)",
+                (matching_name_id, semantic_match_id, unrelated_id),
+            )
+        }
+        self.assertEqual(statuses[matching_name_id], "SUPERSEDED")
+        self.assertEqual(statuses[semantic_match_id], "SUPERSEDED")
+        self.assertEqual(statuses[unrelated_id], "READY")
+
+    def test_source_badge_preserves_superseded_source_status(self) -> None:
+        self.assertEqual(
+            main._compute_source_badge("superseded", 0, 0, 0, 0),
+            "SUPERSEDED",
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

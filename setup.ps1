@@ -18,4 +18,4 @@ Write-Host "[4/4] Pulling required local models (nomic-embed-text + qwen2.5:7b).
 ollama pull nomic-embed-text
 ollama pull qwen2.5:7b
 
-Write-Host "[OK] MetroMesh backend setup complete. Run: .\.venv\Scripts\python.exe main.py" -ForegroundColor Green
+Write-Host "[OK] MetroMesh backend setup complete. Run: .\.venv\Scripts\python.exe backend\main.py" -ForegroundColor Green

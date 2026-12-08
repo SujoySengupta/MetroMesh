@@ -36,7 +36,7 @@
              Exclude="..\backend\test_*.py"
              TargetPath="backend\%(Filename)%(Extension)"
              CopyToPublishDirectory="PreserveNewest" />
-    <Content Include="..\req.txt"
+    <Content Include="..\requirements.txt"
              TargetPath="backend\requirements.txt"
              CopyToPublishDirectory="PreserveNewest" />
   </ItemGroup>

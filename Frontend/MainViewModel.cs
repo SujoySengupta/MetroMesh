@@ -225,7 +225,10 @@ public partial class MainViewModel : ObservableObject
         IEnumerable<SourceItemViewModel> filtered = SelectedSourceFilter switch
         {
             "CONFLICTS" => _allSources.Where(s => s.Badge == "CONFLICT"),
-            "SUPERSEDED" => _allSources.Where(s => s.Badge == "SUPERSEDED"),
+            "SUPERSEDED" => _allSources.Where(s =>
+                string.Equals(s.Status, "SUPERSEDED", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(s.Badge, "SUPERSEDED", StringComparison.OrdinalIgnoreCase) ||
+                s.SupersededCount > 0),
             _ => _allSources
         };
         foreach (var s in filtered) Sources.Add(s);

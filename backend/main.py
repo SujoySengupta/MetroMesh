@@ -533,8 +533,9 @@ def _compute_source_badge(
     Derive UI lifecycle badge:
     LATEST, CONFLICT, SUPERSEDED, REJECTED, PROCESSING, FAILED, QUEUED, CANCELLED
     """
-    if status_val in ("QUEUED", "PROCESSING", "FAILED", "CANCELLED"):
-        return status_val
+    normalized_status = status_val.upper()
+    if normalized_status in ("QUEUED", "PROCESSING", "FAILED", "CANCELLED", "SUPERSEDED"):
+        return normalized_status
     if conflict_count > 0:
         return "CONFLICT"
     if rejected_count > 0 and active_count == 0:

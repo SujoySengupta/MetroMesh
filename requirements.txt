@@ -10,4 +10,3 @@ trafilatura>=1.12.2
 youtube-transcript-api>=0.6.2
 yt-dlp>=2024.10.22
 langchain-text-splitters>=0.3.0
-ollama>=0.3.3
