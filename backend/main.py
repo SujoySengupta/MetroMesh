@@ -1617,6 +1617,9 @@ async def api_chat_stream(
     async def event_generator() -> AsyncGenerator[str, None]:
         t_start = time.perf_counter()
         accumulated_tokens: list[str] = []
+        prompt_tokens = 0
+        eval_tokens = 0
+        latency_sec = 0.0
         ttft_ms: Optional[float] = None
         is_contact_query = CONTACT_QUERY_PATTERN.search(payload.prompt) is not None
 
@@ -1712,6 +1715,9 @@ async def api_chat_stream(
                                 yield _format_sse("token", {"text": delta})
 
                         if chunk_json.get("done"):
+                            prompt_tokens = chunk_json.get("prompt_eval_count", 0) or 0
+                            eval_tokens = chunk_json.get("eval_count", 0) or 0
+                            latency_sec = round(time.perf_counter() - t_start, 2)
                             break
 
             total_gen_ms = (time.perf_counter() - t_gen_start) * 1000.0
@@ -1759,6 +1765,10 @@ async def api_chat_stream(
                     "user_message_id": user_msg_id,
                     "assistant_message_id": assistant_msg_id,
                     "status": "COMPLETE",
+                    "latency_sec": latency_sec,
+                    "prompt_eval_count": prompt_tokens,
+                    "eval_count": eval_tokens,
+                    "total_tokens": prompt_tokens + eval_tokens,
                 },
             )
 

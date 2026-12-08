@@ -220,6 +220,23 @@ public partial class QATurnViewModel : ObservableObject
     [ObservableProperty] private bool _wasStopped;
     [ObservableProperty] private string _statusHeader = "STREAMING RESPONSE...";
 
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(TelemetrySummary))]
+    private double _latencySec;
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(TelemetrySummary))]
+    private int _promptTokens;
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(TelemetrySummary))]
+    private int _evalTokens;
+
+    public string TelemetrySummary =>
+        LatencySec > 0 || PromptTokens > 0 || EvalTokens > 0
+            ? $"  •  {LatencySec:F2}s  •  {PromptTokens + EvalTokens} TOKENS ({PromptTokens} IN / {EvalTokens} OUT)"
+            : string.Empty;
+
     public ObservableCollection<ProvenanceCardDto> ActiveCards { get; } = new();
     public ObservableCollection<ProvenanceCardDto> ConflictCards { get; } = new();
     public ObservableCollection<ProvenanceCardDto> SupersededCards { get; } = new();
@@ -317,6 +334,14 @@ public partial class QATurnViewModel : ObservableObject
             StatusHeader = $"QUESTION {Index:D2} • GROUNDED ANSWER";
     }
 }
+
+public sealed class StreamDoneDto
+{
+    [JsonPropertyName("latency_sec")] public double LatencySec { get; set; }
+    [JsonPropertyName("prompt_eval_count")] public int PromptEvalCount { get; set; }
+    [JsonPropertyName("eval_count")] public int EvalCount { get; set; }
+}
+
 public sealed class GraphEdgeDto
 {
     [JsonPropertyName("relation_type")] public string RelationType { get; set; } = string.Empty;

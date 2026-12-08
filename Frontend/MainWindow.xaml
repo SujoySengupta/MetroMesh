@@ -374,6 +374,11 @@
                                             <TextBlock Text="{x:Bind StatusHeader, Mode=OneWay}" FontFamily="Segoe UI" FontSize="11"
                                                        FontWeight="SemiBold" CharacterSpacing="160"
                                                        Foreground="{ThemeResource SystemAccentColor}"/>
+                                            <TextBlock Text="{x:Bind TelemetrySummary, Mode=OneWay}"
+                                                       FontFamily="Segoe UI" FontSize="11" FontWeight="SemiBold"
+                                                       CharacterSpacing="100"
+                                                       Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                                                       VerticalAlignment="Center"/>
                                             <Border Background="#D83B01" CornerRadius="3" Padding="6,1"
                                                     Visibility="{x:Bind WasStopped, Mode=OneWay}">
                                                 <TextBlock Text="STOPPED" FontSize="10" FontWeight="Bold" Foreground="White"/>

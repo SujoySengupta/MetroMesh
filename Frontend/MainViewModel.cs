@@ -896,6 +896,19 @@ public partial class MainViewModel : ObservableObject
                             App.MainWindowDispatcher?.TryEnqueue(() => turn.SetCards(parsedCards));
                         }
                     }
+                    else if (ev.EventName == "done")
+                    {
+                        var doneEvent = JsonSerializer.Deserialize<StreamDoneDto>(ev.DataJson);
+                        if (doneEvent is not null)
+                        {
+                            App.MainWindowDispatcher?.TryEnqueue(() =>
+                            {
+                                turn.LatencySec = doneEvent.LatencySec;
+                                turn.PromptTokens = doneEvent.PromptEvalCount;
+                                turn.EvalTokens = doneEvent.EvalCount;
+                            });
+                        }
+                    }
                 }
             }
             catch (OperationCanceledException)
