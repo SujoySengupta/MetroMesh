@@ -169,3 +169,5 @@ pytest backend/test_retrieval.py
 * **Network Scope:** The backend binds exclusively to `127.0.0.1:8000` without user authentication and is intended solely for local desktop execution.
 * **Offline vs. External Sources:** All embeddings, vector search, and LLM inference run locally via Ollama; ingesting web URLs or YouTube links requires internet access to fetch remote content.
 * **Session Telemetry:** Latency and token metrics (`prompt_eval_count` / `eval_count`) are displayed live on each completed turn via SSE and are not persisted in historical `chat_messages` rows.
+
+Most of the code was generated with AI assistance. I specified the architecture and features, then integrated, ran and tested the system. 
